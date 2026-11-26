@@ -6,3 +6,14 @@ Untitled.MP4
 *.JPG
 *.PNG
 *.png
+
+# 데이터·캐시 (GitHub에 올리지 않음)
+*.zip
+*.parquet
+cache*/
+clips_summary.csv
+__pycache__/
+# 실행 결과·새 모델 가중치
+runs/
+*.pt
+!yolov8m.pt

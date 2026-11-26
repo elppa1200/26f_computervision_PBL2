@@ -16,6 +16,35 @@
 
 차로 위반 모델(`--lane-model`)은 선택 입력. 지정 시 차로 위반 차량도 비정상주행 이벤트로 함께 누적.
 
+## 1-1. 비정상주행 궤적 방식 (`--lanes`, 이예은 추가)
+
+비정상주행은 사진 한 장이 아니라 **시간에 따른 움직임**이라서, 비정상주행 `.pt` 모델 대신
+차량 궤적을 카메라별 차선과 비교해 판정하는 방식을 추가함. 기존 모델 방식(`--abnormal-model`)도 그대로 동작.
+
+1. COCO 사전학습 YOLO(`--vehicle-model`, 기본 `yolov8m.pt`)로 차량만 검출 + ByteTrack 추적
+2. `anomaly/online.py` 판정기가 차량마다 차선 기준 위치를 계산해 이벤트 판정
+   - `lane_change` 차로변경, `solid_cross` 실선 넘음, `multi_lane_change` 4초 안 2회 이상 차로변경
+   - `straddle` 차선 물기(실험용, 정상 차로변경과 구분이 안 돼 기본 누적 제외)
+3. 이벤트가 **발생한 위치**(선을 넘은 지점)를 격자 셀에 누적 → 이후 흐름은 동일
+
+검증: AI Hub 국도 CCTV 정답 궤적 700클립을 프레임 순서대로 넣었을 때
+차로 유지 유형(n2·n4·n6) 93~100%, 1회 변경 유형 대부분 70~94%, 2회 연속 변경(an5) 90% 일치. 프레임당 약 3ms(CPU).
+
+```bash
+# 1) 카메라 차선 설정 만들기 (영상 첫 프레임에 마우스로 찍기, 카메라당 한 번)
+python -m anomaly.lane_tool draw test.mp4 cams/test.json
+python -m anomaly.lane_tool show test.mp4 cams/test.json --out lanes_check.jpg   # 확인
+
+# 2) 실행
+python detect_system.py --source test.mp4 --lanes cams/test.json \
+    --obstacle-model obstacle_best.pt
+```
+
+추가 출력 `anomaly_events.csv`: `frame, time_sec, track_id, type, x, y, line_id, direction, solid, yellow`
+(이상주행 이벤트 전체 기록, 격자 누적 여부와 무관). 영상의 주황 박스 라벨은 `LANE/SOLID/MULTI/STRADDLE #ID`.
+
+추가 옵션: `--vehicle-conf 0.1`(ByteTrack이 낮은 점수 박스도 쓰므로 낮게), `--anomaly-types`(누적할 이벤트), `--flag-hold 2`(이상 차량 표시 유지 초)
+
 ## 2. 입력
 
 - `--source` : 테스트 영상 경로 (웹캠은 번호)
