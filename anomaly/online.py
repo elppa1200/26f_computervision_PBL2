@@ -14,6 +14,7 @@
 - solid_cross       : 넘은 선이 실선
 - multi_lane_change : multi_window_s 초 안에 2회 이상 차로변경 (연속 차로변경)
 - straddle          : 차선을 넘지 않고 straddle_s 초 이상 선 위에 머무름 (실험용)
+- swerve / hard_brake / stop : 급회피 / 급감속 / 정지 (motion.py)
 
 판정 원리는 lane_geometry.py 와 같다(차선 기준 부호 있는 거리 + 히스테리시스 + 겹선 합침).
 차이는 '미래 프레임을 볼 수 없다'는 점이라, 흔들림 제거를 뒤쪽 창 중앙값으로 하고,
@@ -32,10 +33,11 @@ import numpy as np
 import pandas as pd
 
 from .lane_geometry import ClipLanes, LaneParams, anchor_points
+from .motion import MOTION_TYPES, MotionDetector, MotionParams
 
-EVENT_TYPES = ("lane_change", "solid_cross", "multi_lane_change", "straddle")
+EVENT_TYPES = ("lane_change", "solid_cross", "multi_lane_change", "straddle") + MOTION_TYPES
 # 위험 지점 누적에 기본으로 쓰는 이벤트 (straddle 은 정상 차로변경과 구분이 안 돼서 제외)
-DEFAULT_REPORT = ("lane_change", "solid_cross", "multi_lane_change")
+DEFAULT_REPORT = ("lane_change", "solid_cross", "multi_lane_change") + MOTION_TYPES
 
 
 @dataclass
@@ -98,11 +100,15 @@ class _TrackState:
 class AnomalyDetector:
     """프레임 단위 이상주행 판정기. 카메라(차선 설정) 1개당 1개 만든다."""
 
-    def __init__(self, lanes: ClipLanes, fps: float, params: OnlineParams | None = None):
+    def __init__(self, lanes: ClipLanes, fps: float, params: OnlineParams | None = None,
+                 motion: MotionParams | None = None, use_motion: bool = True,
+                 frame_wh: tuple[int, int] | None = None):
         self.lanes = lanes
         self.fps = float(fps)
         self.p = params or OnlineParams()
         self.tracks: dict[int, _TrackState] = {}
+        # 급회피·급감속·정지 판정 (motion.py). 차선 설정이 없어도 동작한다
+        self.motion = MotionDetector(lanes, fps, motion, frame_wh=frame_wh) if use_motion else None
         self._smooth_n = max(1, round(self.p.smooth_s * self.fps))
         self._flicker_f = self.p.flicker_s * self.fps
         self._multi_f = self.p.multi_window_s * self.fps
@@ -113,9 +119,11 @@ class AnomalyDetector:
     def update(self, frame: int, boxes) -> list[dict]:
         """한 프레임 처리. boxes: [(track_id, x1, y1, x2, y2), ...] → 새 이벤트 목록."""
         events: list[dict] = []
+        boxes = list(boxes)
+        if self.motion is not None:
+            events += self.motion.update(frame, boxes)
         if len(self.lanes) == 0:
             return events
-        boxes = list(boxes)
         if boxes:
             arr = np.asarray([b[1:5] for b in boxes], dtype=float)
             df = pd.DataFrame(arr, columns=["x1", "y1", "x2", "y2"])

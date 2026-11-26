@@ -110,6 +110,36 @@ class ClipLanes:
             out[:, j] = sd
         return out
 
+    def local_axes(self, P: np.ndarray, extend_px: float = 25.0) -> tuple[np.ndarray, np.ndarray]:
+        """점들 P(N,2) 위치의 '도로 방향'과 차로폭.
+
+        반환: (tangent (N,2) 단위벡터 — 가장 가까운 차선의 진행 방향(화면 먼 쪽),
+               lane_w (N,) — 좌우 가장 가까운 차선 사이 거리[px], 한쪽이라도 없으면 NaN)
+        차선이 없거나 모두 범위 밖이면 tangent 는 NaN.
+        """
+        N = len(P)
+        tan = np.full((N, 2), np.nan)
+        best = np.full(N, np.inf)
+        for j, l in enumerate(self.lines):
+            A, B = l["pts"][:-1], l["pts"][1:]
+            D = B - A
+            seg_len = np.hypot(D[:, 0], D[:, 1])
+            rel = P[:, None, :] - A[None, :, :]
+            t = np.clip((rel * D[None]).sum(-1) / (seg_len ** 2)[None], 0, 1)
+            diff = rel - t[..., None] * D[None]
+            dist = np.hypot(diff[..., 0], diff[..., 1])
+            k = dist.argmin(1)
+            d = dist[np.arange(N), k]
+            upd = d < best
+            best[upd] = d[upd]
+            tan[upd] = D[k[upd]] / seg_len[k[upd], None]
+        sd = self.signed_distance(P, extend_px)
+        tan[~np.isfinite(sd).any(1)] = np.nan
+        pos = np.where(sd > 0, sd, np.inf).min(1, initial=np.inf)
+        neg = np.where(sd < 0, -sd, np.inf).min(1, initial=np.inf)
+        lane_w = np.where(np.isfinite(pos) & np.isfinite(neg), pos + neg, np.nan)
+        return tan, lane_w
+
     def _order(self) -> np.ndarray:
         """차선의 왼쪽→오른쪽 순위. 각 차선이 다른 차선의 오른쪽에 몇 개나 있는지로 정한다."""
         L = len(self.lines)

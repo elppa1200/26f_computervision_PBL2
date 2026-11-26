@@ -52,7 +52,7 @@ COLOR_LANE_LINE = (255, 200, 0)  # 궤적 방식: 차선 - 하늘색
 VEHICLE_CLASSES = [2, 3, 5, 7]
 # 궤적 방식 이벤트 표시 이름 (cv2 글꼴은 한글 불가)
 EVENT_LABEL = {"lane_change": "LANE", "solid_cross": "SOLID", "multi_lane_change": "MULTI",
-               "straddle": "STRADDLE"}
+               "straddle": "STRADDLE", "swerve": "SWERVE", "hard_brake": "BRAKE", "stop": "STOP"}
 
 
 def parse_args():
@@ -274,7 +274,8 @@ def main():
         anomaly_f = open(os.path.join(args.out_dir, "anomaly_events.csv"), "w",
                          newline="", encoding="utf-8-sig")
         anomaly_log = csv.DictWriter(anomaly_f, extrasaction="ignore", fieldnames=[
-            "frame", "time_sec", "track_id", "type", "x", "y", "line_id", "direction", "solid", "yellow"])
+            "frame", "time_sec", "track_id", "type", "x", "y", "line_id", "direction", "solid", "yellow",
+            "v_lat", "speed_before", "speed_now", "stopped_s"])
         anomaly_log.writeheader()
 
     # 차량 검출·추적 (ByteTrack, ID 유지)
@@ -306,7 +307,7 @@ def main():
             # 첫 프레임에서 영상 해상도에 맞춰 차선 설정을 불러온다
             if detector is None:
                 lanes = load_lane_config(args.lanes, w, h)
-                detector = AnomalyDetector(lanes, fps)
+                detector = AnomalyDetector(lanes, fps, frame_wh=(w, h))
             for ln in lanes.lines:
                 pts = ln["pts"].astype(int).reshape(-1, 1, 2)
                 cv2.polylines(frame, [pts], False, COLOR_LANE_LINE, 1, cv2.LINE_AA)
