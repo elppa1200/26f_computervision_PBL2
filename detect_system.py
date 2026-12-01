@@ -5,9 +5,16 @@
     -> 셀 위험 조건 충족 시 해당 셀만 장애물/표면 모델 스캔
     -> 장애물 확인 시 빨간 BBox 표시·로그 기록, 미확인 시 패스
 
+비정상주행 판정 방식 2가지:
+    1) 궤적 방식 (--lanes 지정, 권장): COCO 차량 검출 + ByteTrack 궤적을 카메라별 차선과 비교해
+       차로변경·실선 넘음·연속 차로변경을 판정 (anomaly/online.py). 이벤트가 생긴 '위치'를 격자에 누적.
+    2) 모델 방식 (--abnormal-model 지정): 비정상주행 클래스를 직접 검출하는 YOLO 모델 사용.
+
 사용법:
+    # 궤적 방식: 차선 설정 파일은 python -m anomaly.lane_tool draw 영상.mp4 cams/cam01.json 으로 만든다
     python detect_system.py --source video.mp4 \\
-        --abnormal-model abnormal_best.pt --obstacle-model obstacle_best.pt
+        --lanes cams/cam01.json --obstacle-model obstacle_best.pt
+    # 모델 방식
     python detect_system.py --source video.mp4 \\
         --abnormal-model abnormal_best.pt --obstacle-model obstacle_best.pt \\
         --lane-model lane_best.pt --show
@@ -20,6 +27,8 @@ from collections import defaultdict, deque
 import cv2
 import torch
 from ultralytics import YOLO
+
+from anomaly.online import DEFAULT_REPORT, EVENT_TYPES, AnomalyDetector, load_lane_config
 
 # ---------------- 설정값 (실행 환경에 맞게 수정) ----------------
 
@@ -36,13 +45,28 @@ COLOR_LANE = (255, 0, 255)       # 차로 위반 - 보라
 COLOR_HAZARD = (0, 0, 255)       # 위험 지점 - 빨강
 COLOR_GRID = (200, 200, 200)     # 격자 - 회색
 COLOR_SUSPECT = (0, 255, 255)    # 스캔 대기 셀 - 노랑
+COLOR_VEHICLE = (160, 160, 160)  # 궤적 방식: 정상 차량 - 회색
+COLOR_LANE_LINE = (255, 200, 0)  # 궤적 방식: 차선 - 하늘색
+
+# 궤적 방식에서 추적할 COCO 클래스 (car, motorcycle, bus, truck)
+VEHICLE_CLASSES = [2, 3, 5, 7]
+# 궤적 방식 이벤트 표시 이름 (cv2 글꼴은 한글 불가)
+EVENT_LABEL = {"lane_change": "LANE", "solid_cross": "SOLID", "multi_lane_change": "MULTI",
+               "straddle": "STRADDLE", "swerve": "SWERVE", "hard_brake": "BRAKE", "stop": "STOP"}
 
 
 def parse_args():
     """실행 인자 정의."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True, help="영상 파일 경로 또는 웹캠 번호")
-    ap.add_argument("--abnormal-model", required=True, help="비정상주행 모델(.pt)")
+    ap.add_argument("--abnormal-model", default=None, help="비정상주행 모델(.pt), 모델 방식일 때")
+    ap.add_argument("--lanes", default=None, help="카메라 차선 설정 JSON, 궤적 방식일 때")
+    ap.add_argument("--vehicle-model", default="yolov8m.pt", help="궤적 방식 차량 검출 모델 (COCO)")
+    ap.add_argument("--vehicle-conf", type=float, default=0.1,
+                    help="궤적 방식 검출 신뢰도 (ByteTrack이 낮은 점수 박스도 쓰므로 낮게)")
+    ap.add_argument("--anomaly-types", default=",".join(DEFAULT_REPORT),
+                    help=f"격자에 누적할 이벤트 (쉼표 구분, 선택: {','.join(EVENT_TYPES)})")
+    ap.add_argument("--flag-hold", type=float, default=2.0, help="궤적 방식: 이상 차량 표시 유지(초)")
     ap.add_argument("--obstacle-model", required=True, help="도로장애물/표면 모델(.pt)")
     ap.add_argument("--lane-model", default=None, help="차로 위반 모델(.pt), 선택")
     ap.add_argument("--out-dir", default="runs/detect_system", help="결과 저장 폴더")
@@ -59,7 +83,10 @@ def parse_args():
     ap.add_argument("--device", default="0" if torch.cuda.is_available() else "cpu",
                     help="기본: CUDA 가능 시 0(GPU), 불가 시 cpu")
     ap.add_argument("--show", action="store_true", help="실시간 창 표시 (q로 종료)")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if not args.lanes and not args.abnormal_model:
+        ap.error("--lanes(궤적 방식) 또는 --abnormal-model(모델 방식) 중 하나는 지정해야 함")
+    return args
 
 
 def pick_abnormal_ids(names, manual):
@@ -211,17 +238,23 @@ def main():
     os.makedirs(os.path.join(args.out_dir, "snapshots"), exist_ok=True)
 
     # 모델 로드
-    abnormal_model = YOLO(args.abnormal_model)
+    trajectory_mode = args.lanes is not None
+    abnormal_model = None if trajectory_mode else YOLO(args.abnormal_model)
+    vehicle_model = YOLO(args.vehicle_model) if trajectory_mode else None
     obstacle_model = YOLO(args.obstacle_model)
     lane_model = YOLO(args.lane_model) if args.lane_model else None
 
     # 클래스 매핑 확인
-    abnormal_ids = pick_abnormal_ids(abnormal_model.names, args.abnormal_classes)
     hazard_ids = pick_hazard_ids(obstacle_model.names)
-    print("비정상주행 클래스:", [abnormal_model.names[i] for i in sorted(abnormal_ids)])
+    if trajectory_mode:
+        report_types = {s.strip() for s in args.anomaly_types.split(",") if s.strip()}
+        print("비정상주행 판정: 궤적 방식, 누적 이벤트:", sorted(report_types))
+    else:
+        abnormal_ids = pick_abnormal_ids(abnormal_model.names, args.abnormal_classes)
+        print("비정상주행 클래스:", [abnormal_model.names[i] for i in sorted(abnormal_ids)])
+        if not abnormal_ids:
+            print("경고: 비정상주행 클래스 미검출, --abnormal-classes 지정 필요")
     print("위험 장애물 클래스:", [obstacle_model.names[i] for i in sorted(hazard_ids)])
-    if not abnormal_ids:
-        print("경고: 비정상주행 클래스 미검출, --abnormal-classes 지정 필요")
 
     # 시간 단위 -> 프레임 단위 변환
     fps = get_fps(source)
@@ -235,13 +268,34 @@ def main():
     log.writerow(["frame", "time_sec", "event", "cell", "vehicle_ids",
                   "obstacle", "conf", "box", "snapshot"])
 
-    # 비정상주행 차량 검출·추적 (ByteTrack, ID 유지)
-    stream = abnormal_model.track(
-        source=source, stream=True, persist=True, tracker="bytetrack.yaml",
-        conf=args.conf, device=args.device, half=args.device != "cpu", verbose=False,
-    )
+    # 궤적 방식: 이상주행 이벤트 로그 (시간, 차량, 종류, 위치)
+    anomaly_log = None
+    if trajectory_mode:
+        anomaly_f = open(os.path.join(args.out_dir, "anomaly_events.csv"), "w",
+                         newline="", encoding="utf-8-sig")
+        anomaly_log = csv.DictWriter(anomaly_f, extrasaction="ignore", fieldnames=[
+            "frame", "time_sec", "track_id", "type", "x", "y", "line_id", "direction", "solid", "yellow",
+            "v_lat", "speed_before", "speed_now", "stopped_s"])
+        anomaly_log.writeheader()
+
+    # 차량 검출·추적 (ByteTrack, ID 유지)
+    if trajectory_mode:
+        stream = vehicle_model.track(
+            source=source, stream=True, persist=True, tracker="bytetrack.yaml",
+            classes=VEHICLE_CLASSES, conf=args.vehicle_conf, device=args.device,
+            half=args.device != "cpu", verbose=False,
+        )
+    else:
+        stream = abnormal_model.track(
+            source=source, stream=True, persist=True, tracker="bytetrack.yaml",
+            conf=args.conf, device=args.device, half=args.device != "cpu", verbose=False,
+        )
 
     writer = None
+    detector = None
+    lanes = None
+    flagged = {}                     # 궤적 방식: 차량 id -> (표시 만료 프레임, 이벤트 종류)
+    flag_hold_f = args.flag_hold * fps
     frame_idx = -1
     for result in stream:
         frame_idx += 1
@@ -249,13 +303,39 @@ def main():
         h, w = frame.shape[:2]
         t = frame_idx / fps
 
-        # 비정상주행 차량 표시·셀 누적
-        for (x1, y1, x2, y2), tid, c in track_boxes(result):
-            if c not in abnormal_ids:
-                continue
-            grid.add(grid.cell_of((x1 + x2) // 2, y2, w, h), frame_idx, f"A{tid}")
-            cv2.rectangle(frame, (x1, y1), (x2, y2), COLOR_ABNORMAL, 2)
-            draw_label(frame, f"{abnormal_model.names[c]} #{tid}", x1, y1, COLOR_ABNORMAL)
+        if trajectory_mode:
+            # 첫 프레임에서 영상 해상도에 맞춰 차선 설정을 불러온다
+            if detector is None:
+                lanes = load_lane_config(args.lanes, w, h)
+                detector = AnomalyDetector(lanes, fps, frame_wh=(w, h))
+            for ln in lanes.lines:
+                pts = ln["pts"].astype(int).reshape(-1, 1, 2)
+                cv2.polylines(frame, [pts], False, COLOR_LANE_LINE, 1, cv2.LINE_AA)
+            # 차량 궤적 -> 이상주행 판정 -> 이벤트 '발생 위치'를 셀에 누적
+            boxes = track_boxes(result)
+            events = detector.update(frame_idx, [(tid, x1, y1, x2, y2)
+                                                 for (x1, y1, x2, y2), tid, _ in boxes])
+            for ev in events:
+                anomaly_log.writerow(dict(ev, time_sec=f"{ev['t']:.2f}"))
+                if ev["type"] not in report_types:
+                    continue
+                grid.add(grid.cell_of(ev["x"], ev["y"], w, h), frame_idx, f"A{ev['track_id']}")
+                flagged[ev["track_id"]] = (frame_idx + flag_hold_f, ev["type"])
+            for (x1, y1, x2, y2), tid, _ in boxes:
+                exp, typ = flagged.get(tid, (-1, ""))
+                if exp >= frame_idx:
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), COLOR_ABNORMAL, 2)
+                    draw_label(frame, f"{EVENT_LABEL.get(typ, typ)} #{tid}", x1, y1, COLOR_ABNORMAL)
+                else:
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), COLOR_VEHICLE, 1)
+        else:
+            # 비정상주행 차량 표시·셀 누적
+            for (x1, y1, x2, y2), tid, c in track_boxes(result):
+                if c not in abnormal_ids:
+                    continue
+                grid.add(grid.cell_of((x1 + x2) // 2, y2, w, h), frame_idx, f"A{tid}")
+                cv2.rectangle(frame, (x1, y1), (x2, y2), COLOR_ABNORMAL, 2)
+                draw_label(frame, f"{abnormal_model.names[c]} #{tid}", x1, y1, COLOR_ABNORMAL)
 
         # 차로 위반 차량 표시·셀 누적 (선택 모델)
         if lane_model is not None:
@@ -315,6 +395,13 @@ def main():
             cv2.imshow("hazard detection", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
+
+    # 궤적 방식: 영상 끝에서 확정 대기 중이던 이벤트까지 로그에 기록
+    if anomaly_log is not None:
+        if detector is not None:
+            for ev in detector.finish(frame_idx):
+                anomaly_log.writerow(dict(ev, time_sec=f"{ev['t']:.2f}"))
+        anomaly_f.close()
 
     # 자원 해제
     if writer:
