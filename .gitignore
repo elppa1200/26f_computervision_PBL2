@@ -13,7 +13,3 @@ Untitled.MP4
 cache*/
 clips_summary.csv
 __pycache__/
-# 실행 결과·새 모델 가중치
-runs/
-*.pt
-!yolov8m.pt
