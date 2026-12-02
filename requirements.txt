@@ -1,0 +1,4 @@
+ultralytics>=8.2
+pillow
+opencv-python
+# torch (CUDA)는 이미 설치된 2.4.0+cu124 사용
