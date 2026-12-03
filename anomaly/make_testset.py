@@ -280,6 +280,8 @@ def score(gt_dir: Path, runs: Path, before_s: float = 0.5, after_s: float = 1.0,
     per_video, ev_rows = [], []
     for gp in sorted(gt_dir.glob("*.json")):
         gt = json.loads(gp.read_text(encoding="utf-8"))
+        if "video_id" not in gt:                     # _lanes.json 같은 다른 설정 파일
+            continue
         vid, fps = gt["video_id"], gt["fps"]
         rd = runs / vid
         if not rd.exists():
@@ -352,6 +354,32 @@ def score(gt_dir: Path, runs: Path, before_s: float = 0.5, after_s: float = 1.0,
     return res, pv, ev
 
 
+def write_lanes(videos: Path, cache: Path) -> int:
+    """시험 영상마다 구간(클립)별 차선 설정 {영상ID}_lanes.json 을 만든다 (anomaly.system_lane 용).
+    국도 CCTV 는 같은 카메라라도 클립마다 방향·확대가 달라 차선 위치가 바뀌므로 클립마다 따로 둔다.
+    차선은 카메라 설치 때 한 번 그리는 설정값이고, 시험에서는 AI Hub 차선 라벨에서 가져온다 (차량 행동 정답은 안 씀)."""
+    lanes = pd.read_parquet(cache / "lanes.parquet")
+    clips = pd.read_csv(cache / "clips.csv", dtype={"cctv_id": str}).set_index("clip_id")
+    n = 0
+    for gp in sorted(videos.glob("*.json")):
+        gt = json.loads(gp.read_text(encoding="utf-8"))
+        if "clips" not in gt or "video_id" not in gt:
+            continue
+        segs = []
+        for c in gt["clips"]:
+            g = lanes[lanes.clip_id == c["clip_id"]]
+            lines = [dict(line_id=int(lid), type=t.line_type.iloc[0], color=t.color.iloc[0],
+                          points=t.sort_values("pt")[["x", "y"]].round(1).values.tolist())
+                     for lid, t in g.groupby("line_id")]
+            info = clips.loc[c["clip_id"]]
+            segs.append(dict(start=int(c["start"]), clip_id=c["clip_id"], width=int(info.width),
+                             height=int(info.height), lines=lines))
+        (videos / f"{gt['video_id']}_lanes.json").write_text(
+            json.dumps(dict(camera=gt["cctv_id"], segments=segs), ensure_ascii=False), encoding="utf-8")
+        n += 1
+    return n
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="정답 있는 시스템 시험 영상 만들기·채점")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -366,6 +394,8 @@ def main() -> None:
     r.add_argument("--obstacle-height", type=float, default=None,
                    help="PNG 장애물 높이 = 주변 승용차 폭 × 이 값 (0.4 ≈ 70cm 라바콘, 1.0 ≈ 1.8m). 없으면 폭 기준")
     c = sub.add_parser("score"); c.add_argument("gt_dir"); c.add_argument("runs")
+    ln = sub.add_parser("lanes", help="시험 영상마다 구간별 차선 설정(_lanes.json) 만들기")
+    ln.add_argument("videos"); ln.add_argument("cache")
     a = ap.parse_args()
     if a.cmd == "plan":
         df = plan(Path(a.cache), Path(a.available) if a.available else None, a.per_video, a.videos, a.radius, a.obs_scale)
@@ -377,6 +407,8 @@ def main() -> None:
     elif a.cmd == "render":
         render(pd.read_csv(a.plan_csv, dtype={"cctv_id": str}), Path(a.images), Path(a.cache), Path(a.out),
                Path(a.obstacle_png) if a.obstacle_png else None, a.obstacle_height)
+    elif a.cmd == "lanes":
+        print(f"차선 설정 {write_lanes(Path(a.videos), Path(a.cache))}개 → {a.videos}")
     else:
         res, pv, ev = score(Path(a.gt_dir), Path(a.runs))
         Path(a.runs, "score.json").write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -61,7 +61,11 @@ def load_lane_config(path: str | Path, frame_w: int | None = None, frame_h: int 
     {"camera": "cam01", "width": 1280, "height": 720,
      "lines": [{"line_id": 1, "type": "실선", "color": "백색", "points": [[x, y], ...]}, ...]}
     """
-    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    return lanes_from_config(json.loads(Path(path).read_text(encoding="utf-8")), frame_w, frame_h)
+
+
+def lanes_from_config(cfg: dict, frame_w: int | None = None, frame_h: int | None = None) -> ClipLanes:
+    """차선 설정(dict) → ClipLanes. 형식은 load_lane_config 와 같다."""
     sx = (frame_w / cfg["width"]) if frame_w and cfg.get("width") else 1.0
     sy = (frame_h / cfg["height"]) if frame_h and cfg.get("height") else 1.0
     rows = []
