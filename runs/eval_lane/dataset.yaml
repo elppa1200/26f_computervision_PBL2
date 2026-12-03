@@ -1,0 +1,7 @@
+names:
+  0: normal_vehicle
+  1: violation_vehicle
+  2: danger_vehicle
+path: D:/Code/cvPBL2/legacy/datasets/lane_violation
+train: D:/Code/cvPBL2/runs/eval_lane/val_images.txt
+val: D:/Code/cvPBL2/runs/eval_lane/val_images.txt
