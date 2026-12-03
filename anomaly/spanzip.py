@@ -7,6 +7,11 @@ AI Hub 원천데이터는 수백 GB 분할 압축이라 전체를 받기 어렵�
 
     python -m anomaly.spanzip list VS.zip                 # 마지막 조각에 든 파일 수·클립 수 요약
     python -m anomaly.spanzip extract VS.zip OUT --clips clips.txt   # 고른 클립의 이미지만 꺼내기
+
+VS.zip 자리에 다음도 넣을 수 있다 (디스크를 아끼려고 풀거나 합치지 않고 바로 읽음):
+    download.tar          aihub 다운로드 결과 (안에 VS.zip.part0, part1 ... 이 든 tar)
+    VS.zip.part0          조각 파일 중 하나 (같은 폴더의 조각을 번호순으로 이어 읽음)
+    폴더                   그 안의 *.zip.part* 또는 *.zip
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from __future__ import annotations
 import argparse
 import re
 import struct
+import tarfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +42,89 @@ class Entry:
     crc: int
 
 
+class Source:
+    """여러 조각(파일 일부 구간)을 이어 붙인 것처럼 읽는 가상 파일."""
+
+    def __init__(self, segments: list[tuple[Path, int, int]]):
+        self.segments = segments                      # (파일, 시작 위치, 길이)
+        self.starts, t = [], 0
+        for _, _, n in segments:
+            self.starts.append(t)
+            t += n
+        self.size, self.pos, self._fh = t, 0, {}
+
+    def seek(self, pos: int, whence: int = 0) -> int:
+        self.pos = pos if whence == 0 else (self.pos + pos if whence == 1 else self.size + pos)
+        return self.pos
+
+    def tell(self) -> int:
+        return self.pos
+
+    def read(self, n: int = -1) -> bytes:
+        if n < 0:
+            n = self.size - self.pos
+        out = []
+        while n > 0 and self.pos < self.size:
+            k = max(i for i, s in enumerate(self.starts) if s <= self.pos)
+            path, off, length = self.segments[k]
+            inner = self.pos - self.starts[k]
+            take = min(n, length - inner)
+            fh = self._fh.get(path) or self._fh.setdefault(path, open(path, "rb"))
+            fh.seek(off + inner)
+            chunk = fh.read(take)
+            if not chunk:
+                break
+            out.append(chunk)
+            self.pos += len(chunk)
+            n -= len(chunk)
+        return b"".join(out)
+
+    def close(self) -> None:
+        for fh in self._fh.values():
+            fh.close()
+        self._fh = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+_PART = re.compile(r"\.part(\d+)$")
+
+
+def _part_no(name: str) -> int:
+    m = _PART.search(name)
+    return int(m.group(1)) if m else -1
+
+
+def open_source(path: str | Path) -> Source:
+    """zip / 조각 파일 / 폴더 / aihub download.tar 를 하나의 마지막 조각(VS.zip)처럼 연다."""
+    p = Path(path)
+    if p.is_file() and p.suffix.lower() == ".tar":
+        with tarfile.open(p, "r:", errors="surrogateescape") as tf:
+            mem = [m for m in tf.getmembers() if m.isfile() and re.search(r"\.zip(\.part\d+)?$", m.name, re.I)]
+        if not mem:
+            raise ValueError(f"tar 안에 .zip 또는 .zip.part 파일이 없음: {p}")
+        mem.sort(key=lambda m: _part_no(m.name))
+        return Source([(p, m.offset_data, m.size) for m in mem])
+    if p.is_dir():
+        parts = sorted((q for q in p.rglob("*") if q.is_file() and re.search(r"\.zip\.part\d+$", q.name, re.I)),
+                       key=lambda q: _part_no(q.name))
+        if not parts:
+            parts = [q for q in p.rglob("*.zip")][:1]
+        if not parts:
+            raise ValueError(f"폴더 안에 .zip 또는 .zip.part 파일이 없음: {p}")
+        return Source([(q, 0, q.stat().st_size) for q in parts])
+    if _PART.search(p.name):
+        base = _PART.sub("", p.name)
+        parts = sorted((q for q in p.parent.iterdir() if q.name.startswith(base + ".part") and _PART.search(q.name)),
+                       key=lambda q: _part_no(q.name))
+        return Source([(q, 0, q.stat().st_size) for q in parts])
+    return Source([(p, 0, p.stat().st_size)])
+
+
 def _decode(raw: bytes, flags: int) -> str:
     if flags & 0x800:
         return raw.decode("utf-8", "replace")
@@ -49,9 +138,8 @@ def _decode(raw: bytes, flags: int) -> str:
 
 def read_directory(path: str | Path) -> tuple[list[Entry], int]:
     """마지막 조각에서 전체 파일 목록을 읽는다. 반환: (항목 목록, 마지막 조각 번호)"""
-    path = Path(path)
-    size = path.stat().st_size
-    with open(path, "rb") as f:
+    with open_source(path) as f:
+        size = f.size
         tail_len = min(size, 65536 + 22 + 20)
         f.seek(size - tail_len)
         tail = f.read(tail_len)
@@ -145,23 +233,34 @@ def available_images(entries: list[Entry], last_disk: int):
 
 
 def extract(path: str | Path, out_dir: str | Path, clip_ids: set[str] | None = None,
-            verbose: bool = True) -> int:
-    """고른 클립의 이미지를 OUT/클립ID/파일명 으로 꺼낸다. 반환: 꺼낸 파일 수"""
+            verbose: bool = True, jpg_quality: int | None = None) -> int:
+    """고른 클립의 이미지를 OUT/클립ID/파일명 으로 꺼낸다. 반환: 꺼낸 파일 수
+    jpg_quality 를 주면 JPG 로 바꿔 저장 (95면 눈으로 구분 어려운 고화질, 용량은 PNG의 약 1/5~1/10)"""
     entries, last = read_directory(path)
     imgs = available_images(entries, last)
     if clip_ids is not None:
         imgs = [x for x in imgs if x[0] in clip_ids]
     imgs.sort(key=lambda x: x[2].offset)          # 파일 앞에서부터 순서대로 읽어 빠르게
     out_dir = Path(out_dir)
-    size = Path(path).stat().st_size
+    if jpg_quality:
+        import cv2
+        import numpy as np
     n = 0
-    with open(path, "rb") as f:
+    with open_source(path) as f:
+        size = f.size
         for k, (clip, _, e) in enumerate(imgs):
             data = _read_entry(f, e, size)
             if data is None:
                 continue
             dst = out_dir / clip / Path(e.name.replace("\\", "/")).name
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if jpg_quality and dst.suffix.lower() != ".jpg":
+                im = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                ok, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, int(jpg_quality)]) if im is not None else (False, None)
+                if not ok:
+                    raise ValueError(f"이미지를 읽을 수 없음: {e.name}")
+                dst = dst.with_suffix(".jpg")
+                data = buf.tobytes()
             dst.write_bytes(data)
             n += 1
             if verbose and (k + 1) % 2000 == 0:
@@ -190,6 +289,7 @@ def main() -> None:
     s = sub.add_parser("list"); s.add_argument("zip"); s.add_argument("--save", help="클립 목록 csv 저장")
     x = sub.add_parser("extract"); x.add_argument("zip"); x.add_argument("out")
     x.add_argument("--clips", help="꺼낼 클립ID 목록 파일 (한 줄에 하나, 또는 clip_id 열이 있는 csv)")
+    x.add_argument("--jpg", type=int, default=None, metavar="품질", help="JPG로 바꿔 저장 (예: 95)")
     a = ap.parse_args()
     if a.cmd == "list":
         df = summarize(a.zip)
@@ -204,7 +304,7 @@ def main() -> None:
             col = head.index("clip_id") if "clip_id" in head else 0      # csv면 clip_id 열, 아니면 첫 열
             rows = text[1:] if "clip_id" in head else text
             clips = {t.split(",")[col].strip() for t in rows if t.strip()}
-        n = extract(a.zip, a.out, clips)
+        n = extract(a.zip, a.out, clips, jpg_quality=a.jpg)
         print(f"꺼낸 이미지 {n:,}장 → {a.out}")
 
 
