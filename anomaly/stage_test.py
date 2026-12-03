@@ -60,7 +60,8 @@ def _gt_events(gt: dict, objs: pd.DataFrame) -> dict[int, list[tuple[str, float,
     return by_frame
 
 
-def replay(gt: dict, objs: pd.DataFrame, sysmod, a, obs=None, video: Path | None = None) -> dict:
+def replay(gt: dict, objs: pd.DataFrame, sysmod, a, obs=None, video: Path | None = None,
+           alerts_out: list | None = None) -> dict:
     """정답 이상주행으로 경보 구역 관리자를 돌린다. obs=None 이면 '완벽한 장애물 판정'(구역이 장애물을 덮으면 찾았다고 봄)."""
     fps, (W, H), n = gt["fps"], gt["size"], gt["n_frames"]
     rows, cols = (int(v) for v in a.grid.lower().split("x"))
@@ -99,6 +100,8 @@ def replay(gt: dict, objs: pd.DataFrame, sysmod, a, obs=None, video: Path | None
                 alerts.append({"frame": f, "roi_box": list(roi), "obstacles": found})
     if cap is not None:
         cap.release()
+    if alerts_out is not None:
+        alerts_out.extend(alerts)
     roi_hit = oc is not None and any(_inside(al["roi_box"], oc) for al in alerts)
     obj_hit = oc is not None and any(_hits(o["box"], gt["obstacle"]["box"]) for al in alerts for o in al["obstacles"])
     n_obj = sum(len(al["obstacles"]) for al in alerts)

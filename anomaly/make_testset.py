@@ -145,10 +145,11 @@ def box_sprite(w: int) -> tuple[np.ndarray, np.ndarray]:
     return img, a
 
 
-def load_png_sprite(path: Path, w: int) -> tuple[np.ndarray, np.ndarray]:
+def load_png_sprite(path: Path, w: float, h: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """배경 투명 PNG 를 폭 w (또는 높이 h 가 주어지면 높이 h) 에 맞춰 줄인다."""
     import cv2
     im = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-    scale = max(6, int(round(w))) / im.shape[1]
+    scale = (max(6, int(round(h))) / im.shape[0]) if h else (max(6, int(round(w))) / im.shape[1])
     im = cv2.resize(im, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     if im.shape[2] == 4:
         return im[:, :, :3].copy(), im[:, :, 3].astype(np.float32) / 255
@@ -191,7 +192,10 @@ def _frames(d: Path) -> list[tuple[int, Path]]:
     return sorted(out)
 
 
-def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle_png: Path | None = None) -> None:
+def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle_png: Path | None = None,
+           obs_height: float | None = None, obs_scale: float = 0.5) -> None:
+    """obs_height: 장애물 높이 = 주변 승용차 폭 × 이 값 (PNG 일 때). 승용차 폭 1.8m 기준 0.4 ≈ 70cm 라바콘.
+    plan 의 obs_w 는 '주변 차 폭 × obs_scale' 이라 승용차 폭 = obs_w / obs_scale."""
     import cv2
     out.mkdir(parents=True, exist_ok=True)
     _, obj = _load(cache)
@@ -202,7 +206,8 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
         r0 = p.iloc[0]
         W, H = int(r0.width), int(r0.height)
         has_obs = bool(r0.obstacle)
-        spr, al = (load_png_sprite(obstacle_png, r0.obs_w) if obstacle_png else box_sprite(r0.obs_w)) if has_obs else (None, None)
+        obs_h = obs_height * r0.obs_w / obs_scale if (obstacle_png and obs_height) else None
+        spr, al = (load_png_sprite(obstacle_png, r0.obs_w, obs_h) if obstacle_png else box_sprite(r0.obs_w)) if has_obs else (None, None)
         writer = cv2.VideoWriter(str(out / f"{vid}.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
         vf, cuts, events, normals, clip_info, gt_rows, obs_box, missing = 0, [], [], [], [], [], None, []
         preview = None
@@ -240,7 +245,9 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
             pd.concat(gt_rows).astype({"vframe": int}).to_parquet(out / f"{vid}_objects.parquet")
         gt = dict(video_id=vid, type=r0.type, cctv_id=r0.cctv_id, fps=FPS, size=[W, H], n_frames=vf,
                   obstacle=dict(present=has_obs, box=list(obs_box) if obs_box else None,
-                                point=[r0.obs_x, r0.obs_y], width_px=r0.obs_w),
+                                point=[r0.obs_x, r0.obs_y], width_px=r0.obs_w,
+                                kind=Path(obstacle_png).stem if obstacle_png else "box",
+                                height_px=int(al.shape[0]) if has_obs else None),
                   clips=clip_info, cuts=cuts, abnormal_events=events, normal_maneuvers=normals, missing_clips=missing)
         (out / f"{vid}.json").write_text(json.dumps(gt, ensure_ascii=False, indent=1), encoding="utf-8")
         if preview is not None:
@@ -356,6 +363,8 @@ def main() -> None:
     s.add_argument("--obs-scale", type=float, default=0.5, help="장애물 폭 = 주변 차 폭 × 이 값")
     r = sub.add_parser("render"); r.add_argument("plan_csv"); r.add_argument("images"); r.add_argument("cache"); r.add_argument("out")
     r.add_argument("--obstacle-png", default=None, help="장애물 사진(배경 투명 PNG). 없으면 종이 상자 그림")
+    r.add_argument("--obstacle-height", type=float, default=None,
+                   help="PNG 장애물 높이 = 주변 승용차 폭 × 이 값 (0.4 ≈ 70cm 라바콘, 1.0 ≈ 1.8m). 없으면 폭 기준")
     c = sub.add_parser("score"); c.add_argument("gt_dir"); c.add_argument("runs")
     a = ap.parse_args()
     if a.cmd == "plan":
@@ -367,7 +376,7 @@ def main() -> None:
         print("  카메라별:", v.cctv_id.value_counts().to_dict())
     elif a.cmd == "render":
         render(pd.read_csv(a.plan_csv, dtype={"cctv_id": str}), Path(a.images), Path(a.cache), Path(a.out),
-               Path(a.obstacle_png) if a.obstacle_png else None)
+               Path(a.obstacle_png) if a.obstacle_png else None, a.obstacle_height)
     else:
         res, pv, ev = score(Path(a.gt_dir), Path(a.runs))
         Path(a.runs, "score.json").write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
