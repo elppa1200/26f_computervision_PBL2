@@ -261,6 +261,14 @@ def _f1(tp, fp, fn):
     return dict(TP=tp, FP=fp, FN=fn, 정밀도=round(p, 3), 재현율=round(r, 3), F1=round(2 * p * r / max(p + r, 1e-9), 3))
 
 
+def _hits_obstacle(det, gtbox, margin: float = 0.5, min_px: float = 6.0) -> bool:
+    """찾은 물체 박스가 진짜 장애물 박스(사방으로 50%, 최소 6px 넓힘)와 겹치면 맞음."""
+    gx1, gy1, gx2, gy2 = gtbox
+    mx, my = max(min_px, (gx2 - gx1) * margin), max(min_px, (gy2 - gy1) * margin)
+    x1, y1, x2, y2 = det
+    return x1 < gx2 + mx and x2 > gx1 - mx and y1 < gy2 + my and y2 > gy1 - my
+
+
 def score(gt_dir: Path, runs: Path, before_s: float = 0.5, after_s: float = 1.0, cut_s: float = 1.0):
     per_video, ev_rows = [], []
     for gp in sorted(gt_dir.glob("*.json")):
@@ -270,14 +278,13 @@ def score(gt_dir: Path, runs: Path, before_s: float = 0.5, after_s: float = 1.0,
         if not rd.exists():
             continue
         alerts = json.loads((rd / "alerts.json").read_text(encoding="utf-8")) if (rd / "alerts.json").exists() else []
-        # ① 위험 경보: 장애물이 경보 구역 안에 있으면 맞음
+        # ① 위험 경보: 경보에서 찾은 장애물 박스가 진짜 장애물과 겹쳐야 맞음
+        #    (경보 구역 안에 장애물이 있기만 하면 맞다고 보면, 엉뚱한 물체를 찾아도 맞음으로 세져서 안 됨)
         ob = gt["obstacle"]
         hit = False
         if ob["present"] and ob["box"]:
-            ocx, ocy = (ob["box"][0] + ob["box"][2]) / 2, (ob["box"][1] + ob["box"][3]) / 2
             for a in alerts:
-                x1, y1, x2, y2 = a["roi_box"]
-                if x1 <= ocx <= x2 and y1 <= ocy <= y2:
+                if any(_hits_obstacle(o["box"], ob["box"]) for o in a.get("obstacles", [])):
                     hit = True
                     first = a["time_sec"]
                     break
