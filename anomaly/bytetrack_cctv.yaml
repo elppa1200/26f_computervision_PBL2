@@ -1,0 +1,12 @@
+# 국도 CCTV(10fps, 먼 곳의 작은 차)용 ByteTrack 설정. ultralytics 기본값(bytetrack.yaml)에서 두 가지만 바꿈.
+# - fuse_score: False  기본값은 매칭 점수 = IoU × 검출 신뢰도. CCTV 의 작은 차는 신뢰도가 0.3~0.6 이라
+#                      IoU 가 0.4~0.7 이상이어야 이어지는데, 10fps 에서는 차가 한 프레임에 많이 움직여서 대부분 끊긴다.
+# - match_thresh: 0.9  IoU 0.1 이상이면 같은 차로 이을 수 있게 (10fps 라 프레임 사이 이동이 큼)
+# 근거: 개발용 영상(학습용 Training 클립)에서 한 장면에 차를 8대 검출하는데 기본값은 2~3대만 따라감 → 이 설정으로 7~10대.
+tracker_type: bytetrack
+track_high_thresh: 0.25
+track_low_thresh: 0.1
+new_track_thresh: 0.25
+track_buffer: 30
+match_thresh: 0.9
+fuse_score: False

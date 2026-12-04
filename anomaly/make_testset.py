@@ -35,7 +35,7 @@ FPS = 10.0
 def _load(cache: Path):
     clips = pd.read_csv(cache / "clips.csv", dtype={"cctv_id": str})
     obj = pd.read_parquet(cache / "objects.parquet",
-                          columns=["clip_id", "frame", "obj_id", "x1", "y1", "x2", "y2", "foot_x", "foot_y", "code"])
+                          columns=["clip_id", "frame", "obj_id", "x1", "y1", "x2", "y2", "foot_x", "foot_y", "code", "category"])
     return clips, obj
 
 
@@ -221,6 +221,7 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
     plan 의 obs_w 는 '주변 차 폭 × obs_scale' 이라 승용차 폭 = obs_w / obs_scale.
     trim: 클립마다 장애물 자리를 차가 밟고 지나가지 않는 가장 긴 구간(이상주행 장면 포함, min_s 초 이상)만 씀."""
     import cv2
+    from .gt_tracks import link_clip
     out.mkdir(parents=True, exist_ok=True)
     _, obj = _load(cache)
     obj = obj[obj.clip_id.isin(plan_df.clip_id)]
@@ -261,7 +262,11 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
                 writer.write(im)
                 if preview is None and k == len(imgs) // 2:
                     preview = im.copy()
-            lab = obj[obj.clip_id == cid].copy()
+            lab = obj[obj.clip_id == cid].sort_values(["frame", "obj_id"]).copy()
+            # AI Hub 라벨의 차 번호는 프레임마다 바뀌는 경우가 있어, 같은 차끼리 이어 붙인 번호로 바꾼다 (gt_tracks).
+            # 안 바꾸면 차 1대의 이상주행이 1프레임짜리 여러 대로 쪼개져 '차 단위' 채점이 틀어진다.
+            lab = lab[(lab.x2 > lab.x1) & (lab.y2 > lab.y1)]
+            lab["obj_id"] = link_clip(lab)
             lab["vframe"] = lab.frame.map(fmap)
             lab = lab.dropna(subset=["vframe"])
             for (oid, kind), t in lab.assign(kind=lab.code.str[:2]).groupby(["obj_id", "kind"]):
@@ -376,7 +381,7 @@ def score(gt_dir: Path, runs: Path, before_s: float = 0.5, after_s: float = 1.0,
     res["A만(이상주행+장애물)"] = _f1(int(ad.맞음.sum()), int(ad.엉뚱한경보.sum()) + int((pv.type.isin(["B", "C"]) & (pv.경보수 > 0)).sum()),
                                  int((~ad.맞음).sum()))
     res["종류별 경보 영상 비율"] = pv.groupby("type").apply(lambda d: round(float((d.경보수 > 0).mean()), 3), include_groups=False).to_dict()
-    res["경보까지 걸린 시간(초, 첫 이상주행부터)"] = pv.경보까지_초.dropna().describe().round(2).to_dict()
+    res["경보까지 걸린 시간(초, 첫 이상주행부터)"] = pd.to_numeric(pv.경보까지_초, errors="coerce").dropna().describe().round(2).to_dict()
     if not ev.empty:
         g = ev[ev.kind == "an_gt"].astype({"found": bool})
         n_match = int((ev.kind == "an").sum())

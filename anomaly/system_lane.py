@@ -38,6 +38,8 @@ def main() -> None:
     ap.add_argument("--obstacle-imgsz", default=None,
                     help="경보 구역을 장애물 모델에 넣는 입력 크기 (기본: main 과 같음). 640,1280 = 원래 크기와 확대 둘 다 검사해서 작은 물체도 찾기 (anomaly/obstacle_zoom.py)")
     ap.add_argument("--drop-on-vehicles", action="store_true", help="추적 중인 차 위에 나온 장애물은 버림 (anomaly/obstacle_zoom.py)")
+    ap.add_argument("--tracker", default=None,
+                    help="차 따라가기(ByteTrack) 설정 파일. 예: anomaly/bytetrack_cctv.yaml (국도 CCTV 10fps·작은 차용, 파일 안 설명 참고)")
     a, rest = ap.parse_known_args()
 
     sys.path.insert(0, str(Path(a.system).resolve()))
@@ -67,16 +69,29 @@ def main() -> None:
             now_boxes[:] = [b[1:] for b in boxes]               # 장애물 검사에서 '차 위 장애물' 거를 때 씀
             events = self.main.update(frame_idx, boxes)
             k = max(i for i, s in enumerate(segments) if s["start"] <= frame_idx) if frame_idx >= segments[0]["start"] else 0
+            pending = []
             if k != self.k:                                     # 카메라 방향이 바뀌면 그 구간 차선으로 새로 시작
+                if self.det is not None:                        # 확인 대기 중이던 차선 넘음은 버리지 않고 확정 (예전엔 버려졌음)
+                    pending = self.det.finish(frame_idx)
                 self.k = k
                 self.det = AnomalyDetector(lanes_from_config(segments[k], *self.wh), self.fps, frame_wh=self.wh)
-            for e in self.det.update(frame_idx, [(int(t), x1, y1, x2, y2) for t, x1, y1, x2, y2 in boxes]):
+            for e in pending + self.det.update(frame_idx, [(int(t), x1, y1, x2, y2) for t, x1, y1, x2, y2 in boxes]):
                 if e["type"] in ds.MOTION_TYPES:
                     e = dict(e, type=f"lane_{e['type']}")
                 events.append(e)
             return events
 
     ds.MotionRuleDetector = LanePlusMotion
+    if a.tracker:                                               # main 은 tracker="bytetrack.yaml" 로 고정이라 호출할 때 바꿔 끼움
+        from ultralytics.engine.model import Model
+        tracker = str(Path(a.tracker).resolve())
+        _track = Model.track
+
+        def track(self, *args, **kw):
+            if kw.get("tracker") in (None, "bytetrack.yaml"):
+                kw["tracker"] = tracker
+            return _track(self, *args, **kw)
+        Model.track = track
     if a.obstacle_imgsz or a.drop_on_vehicles:                  # 장애물 검사도 CCTV 에 맞게 (obstacle_zoom.py 설명 참고)
         ds.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: now_boxes) if a.drop_on_vehicles else None)
     ds.EVENT_LABEL.update({"lane_change": "LANE", "solid_cross": "SOLID", "multi_lane_change": "MULTI",
