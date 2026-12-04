@@ -27,6 +27,7 @@ import json
 import sys
 from pathlib import Path
 
+from .obstacle_zoom import make_scan_roi
 from .online import DEFAULT_REPORT, AnomalyDetector, lanes_from_config
 
 
@@ -34,6 +35,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--system", required=True, help="main 을 받은 폴더 (detect_system.py 가 있는 곳)")
     ap.add_argument("--lanes", required=True, help="카메라 차선 설정 JSON (lane_tool 형식, 또는 구간별 {\"segments\": [{\"start\": 프레임, ...}]})")
+    ap.add_argument("--obstacle-imgsz", default=None,
+                    help="경보 구역을 장애물 모델에 넣는 입력 크기 (기본: main 과 같음). 640,1280 = 원래 크기와 확대 둘 다 검사해서 작은 물체도 찾기 (anomaly/obstacle_zoom.py)")
+    ap.add_argument("--drop-on-vehicles", action="store_true", help="추적 중인 차 위에 나온 장애물은 버림 (anomaly/obstacle_zoom.py)")
     a, rest = ap.parse_known_args()
 
     sys.path.insert(0, str(Path(a.system).resolve()))
@@ -45,6 +49,7 @@ def main() -> None:
     segments = sorted(segments, key=lambda s: s["start"])
 
     MainMotion = ds.MotionRuleDetector                          # main 원래 속도 규칙 (그대로 함께 돌림)
+    now_boxes: list = []                                        # 지금 프레임의 차 상자
 
     class LanePlusMotion:
         """main 의 MotionRuleDetector 와 같은 모양: (fps, (w, h)) 로 만들고 update(frame, boxes) → 이벤트 목록.
@@ -59,6 +64,7 @@ def main() -> None:
 
         def update(self, frame_idx: int, boxes) -> list[dict]:
             boxes = list(boxes)
+            now_boxes[:] = [b[1:] for b in boxes]               # 장애물 검사에서 '차 위 장애물' 거를 때 씀
             events = self.main.update(frame_idx, boxes)
             k = max(i for i, s in enumerate(segments) if s["start"] <= frame_idx) if frame_idx >= segments[0]["start"] else 0
             if k != self.k:                                     # 카메라 방향이 바뀌면 그 구간 차선으로 새로 시작
@@ -71,6 +77,8 @@ def main() -> None:
             return events
 
     ds.MotionRuleDetector = LanePlusMotion
+    if a.obstacle_imgsz or a.drop_on_vehicles:                  # 장애물 검사도 CCTV 에 맞게 (obstacle_zoom.py 설명 참고)
+        ds.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: now_boxes) if a.drop_on_vehicles else None)
     ds.EVENT_LABEL.update({"lane_change": "LANE", "solid_cross": "SOLID", "multi_lane_change": "MULTI",
                            "lane_swerve": "L-SWERVE", "lane_hard_brake": "L-BRAKE", "lane_stop": "L-STOP"})
     if "--anomaly-types" not in rest:                           # main 기본 종류 + 내 판정기의 기본 보고 종류 (예전에 정한 그대로)

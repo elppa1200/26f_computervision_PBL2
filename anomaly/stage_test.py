@@ -60,6 +60,9 @@ def _gt_events(gt: dict, objs: pd.DataFrame) -> dict[int, list[tuple[str, float,
     return by_frame
 
 
+_NOW_BOXES: list = []
+
+
 def replay(gt: dict, objs: pd.DataFrame, sysmod, a, obs=None, video: Path | None = None,
            alerts_out: list | None = None) -> dict:
     """정답 이상주행으로 경보 구역 관리자를 돌린다. obs=None 이면 '완벽한 장애물 판정'(구역이 장애물을 덮으면 찾았다고 봄)."""
@@ -74,6 +77,7 @@ def replay(gt: dict, objs: pd.DataFrame, sysmod, a, obs=None, video: Path | None
         import cv2
         cap = cv2.VideoCapture(str(video))
     n_roi, roi_cover, alerts = 0, False, []
+    vb = objs.groupby("vframe")[["x1", "y1", "x2", "y2"]].apply(lambda d: d.values.tolist()).to_dict() if obs is not None else {}
     seen_roi: set[tuple[int, int]] = set()
     for f in range(n):
         frame = None
@@ -81,6 +85,7 @@ def replay(gt: dict, objs: pd.DataFrame, sysmod, a, obs=None, video: Path | None
             ok, frame = cap.read()
             if not ok:
                 break
+        _NOW_BOXES[:] = vb.get(f, [])                         # 이 프레임의 차 상자 (차 위 장애물 거르기용)
         for vid, x, y in ev.get(f, []):
             mgr.add_event(f, vid, x, y, W, H)
         scans, _ = mgr.step(f, W, H, a.roi_scan_stride)
@@ -171,6 +176,8 @@ def main() -> None:
     ap.add_argument("--roi-scan-stride", type=int, default=3)
     ap.add_argument("--obstacle-conf", type=float, default=0.3)
     ap.add_argument("--obstacle-classes", default=None)
+    ap.add_argument("--obstacle-imgsz", default=None, help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
+    ap.add_argument("--drop-on-vehicles", action="store_true", help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
     ap.add_argument("--only", default=None, help="이 글자로 시작하는 영상만 (시험용)")
     a = ap.parse_args()
     videos, runs, system = Path(a.videos), Path(a.runs), Path(a.system).resolve()
@@ -179,6 +186,10 @@ def main() -> None:
     import detect_system as sysmod                        # main 코드 그대로 불러옴
     from ultralytics import YOLO
     obs_model = YOLO(str(system / "obstacle_best.pt"))
+    if a.obstacle_imgsz or a.drop_on_vehicles:
+        from .obstacle_zoom import make_scan_roi
+        sysmod.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: _NOW_BOXES) if a.drop_on_vehicles else None)
+        print("장애물 검사 변경: 입력 크기", a.obstacle_imgsz or "그대로", "| 차 위 장애물 버림" if a.drop_on_vehicles else "")
     ids = sysmod.pick_class_ids(obs_model.names, a.obstacle_classes, exclude=sysmod.IGNORE_OBSTACLE_KW)
     print("장애물 모델 위험 클래스:", [obs_model.names[i] for i in sorted(ids)])
 
