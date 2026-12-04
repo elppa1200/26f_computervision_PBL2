@@ -178,6 +178,7 @@ def main() -> None:
     ap.add_argument("--obstacle-classes", default=None)
     ap.add_argument("--obstacle-imgsz", default=None, help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
     ap.add_argument("--drop-on-vehicles", action="store_true", help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
+    ap.add_argument("--obstacle-model", default=None, help="장애물 모델 .pt (기본: main 의 obstacle_best.pt)")
     ap.add_argument("--only", default=None, help="이 글자로 시작하는 영상만 (시험용)")
     a = ap.parse_args()
     videos, runs, system = Path(a.videos), Path(a.runs), Path(a.system).resolve()
@@ -185,7 +186,7 @@ def main() -> None:
     sys.path.insert(0, str(system))
     import detect_system as sysmod                        # main 코드 그대로 불러옴
     from ultralytics import YOLO
-    obs_model = YOLO(str(system / "obstacle_best.pt"))
+    obs_model = YOLO(a.obstacle_model or str(system / "obstacle_best.pt"))
     if a.obstacle_imgsz or a.drop_on_vehicles:
         from .obstacle_zoom import make_scan_roi
         sysmod.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: _NOW_BOXES) if a.drop_on_vehicles else None)

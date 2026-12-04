@@ -194,8 +194,9 @@ class _Progress:
 
 
 def extract_stream(raw, out_dir: Path, jpg_quality: int | None = 95, clip_ids: set[str] | None = None,
-                   verbose: bool = True) -> dict:
-    """tar 스트림(또는 파일)에서 이미지를 꺼내 OUT/클립ID/ 에 저장. 이미 있는 파일은 건너뜀."""
+                   verbose: bool = True, names: set[str] | None = None) -> dict:
+    """tar 스트림(또는 파일)에서 이미지를 꺼내 OUT/클립ID/ 에 저장. 이미 있는 파일은 건너뜀.
+    names 를 주면 파일 이름(확장자 뺀 것)이 그 안에 있는 것만 OUT/ 바로 아래에 저장 (클립 폴더 없이)."""
     import cv2
     import numpy as np
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -205,12 +206,12 @@ def extract_stream(raw, out_dir: Path, jpg_quality: int | None = 95, clip_ids: s
         raw.stats = stats
     for name, method, crc, data in iter_zip_entries(TarZipStream(raw), stats):
         m = _IMG.search(name.replace("\\", "/"))
-        if not m or (clip_ids is not None and m.group(1) not in clip_ids):
+        fname = Path(name.replace("\\", "/")).name
+        if not m or (clip_ids is not None and m.group(1) not in clip_ids)                 or (names is not None and Path(fname).stem not in names):
             stats["other"] += 1
             continue
-        clip = m.group(1)
-        fname = Path(name.replace("\\", "/")).name
-        dst = out_dir / clip / (Path(fname).stem + ".jpg" if jpg_quality else fname)
+        sub = out_dir if names is not None else out_dir / m.group(1)
+        dst = sub / (Path(fname).stem + ".jpg" if jpg_quality else fname)
         if dst.exists():
             stats["existing"] += 1
             continue
@@ -233,7 +234,7 @@ def extract_stream(raw, out_dir: Path, jpg_quality: int | None = 95, clip_ids: s
 
 
 def download(out_dir: Path, dataset: int, filekey: int, key: str, jpg_quality: int | None, retries: int,
-             clip_ids: set[str] | None = None) -> dict:
+             clip_ids: set[str] | None = None, names: set[str] | None = None) -> dict:
     """받으면서 꺼내기. 끊기면 처음부터 다시 받되(서버가 이어받기 미지원) 이미 저장한 이미지는 건너뜀."""
     import urllib.error
     import urllib.request
@@ -250,7 +251,7 @@ def download(out_dir: Path, dataset: int, filekey: int, key: str, jpg_quality: i
                 if "json" in ctype or "text" in ctype:
                     print("서버 응답:", r.read(2000).decode("utf-8", "replace"))
                     return {}
-                st = extract_stream(r, out_dir, jpg_quality, clip_ids)
+                st = extract_stream(r, out_dir, jpg_quality, clip_ids, names=names)
         except urllib.error.HTTPError as e:
             print(f"다운로드 실패 (HTTP {e.code}):", e.read(2000).decode("utf-8", "replace"))
             return {}
