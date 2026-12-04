@@ -65,7 +65,7 @@ def obstacle_candidates(obj: pd.DataFrame) -> pd.DataFrame:
 
 
 def plan(cache: Path, available: Path | None, per_video: int = 4, videos: int = 2,
-         radius: float = 0.08, obs_scale: float = 0.5, seed: int = 0) -> pd.DataFrame:
+         radius: float = 0.08, obs_scale: float = 0.5, seed: int = 0, shift: bool = False) -> pd.DataFrame:
     clips, obj = _load(cache)
     if available is not None:
         av = pd.read_csv(available)
@@ -93,8 +93,9 @@ def plan(cache: Path, available: Path | None, per_video: int = 4, videos: int = 
         near = obj[obj.clip_id.isin(g.clip_id)]
         near = near[np.hypot(near.foot_x - ox, near.foot_y - oy) < radius * w]
         obs_w = max(10.0, float((near.x2 - near.x1).median() * obs_scale)) if len(near) else 12.0
-        # 다른(정상) 차가 상자 위를 그냥 지나가면 어색하므로, 후보 주변에서 정상 차가 가장 덜 지나가는 자리로 옮김
-        if len(near):
+        # (예전 방식, shift=True) 정상 차가 가장 덜 지나가는 자리로 옆으로 옮김 → 도로 밖으로 나가는 경우가 많았음.
+        # 지금은 이상주행 차가 피한 자리에 그대로 두고, 차가 장애물 위를 지나가는 장면은 render 에서 잘라냄.
+        if shift and len(near):
             cw, ch = float((near.x2 - near.x1).median()), float((near.y2 - near.y1).median())
             normal = obj[obj.clip_id.isin(g.clip_id) & (obj.code == "n8")]
             best = None
@@ -192,10 +193,33 @@ def _frames(d: Path) -> list[tuple[int, Path]]:
     return sorted(out)
 
 
+def _clear_window(fnos: list[int], lab: pd.DataFrame, ox: float, oy: float, ow: float, min_frames: int = 20):
+    """장애물 밑변 (ox, oy) 를 어떤 차의 아랫부분도 덮지 않는 프레임이 이어진 구간 중
+    이상주행 프레임이 가장 많은 구간 [i, j) (클립 안 순서). 이상주행 장면이 없거나 너무 짧으면 None."""
+    h = lab.y2 - lab.y1
+    over = lab[(lab.x1 - ow / 2 <= ox) & (ox <= lab.x2 + ow / 2) & (lab.y2 - 0.4 * h <= oy) & (oy <= lab.y2 + 0.1 * h)]
+    bad = set(over.frame)
+    ab = set(lab[lab.code.str.startswith("an")].frame)
+    best, i = None, 0
+    while i < len(fnos):
+        if fnos[i] in bad:
+            i += 1
+            continue
+        j = i
+        while j < len(fnos) and fnos[j] not in bad:
+            j += 1
+        n_ab = sum(f in ab for f in fnos[i:j])
+        if j - i >= min_frames and n_ab > 0 and (best is None or (n_ab, j - i) > best[0]):
+            best = ((n_ab, j - i), i, j)
+        i = j
+    return None if best is None else (best[1], best[2])
+
+
 def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle_png: Path | None = None,
-           obs_height: float | None = None, obs_scale: float = 0.5) -> None:
+           obs_height: float | None = None, obs_scale: float = 0.5, trim: bool = True, min_s: float = 1.0) -> None:
     """obs_height: 장애물 높이 = 주변 승용차 폭 × 이 값 (PNG 일 때). 승용차 폭 1.8m 기준 0.4 ≈ 70cm 라바콘.
-    plan 의 obs_w 는 '주변 차 폭 × obs_scale' 이라 승용차 폭 = obs_w / obs_scale."""
+    plan 의 obs_w 는 '주변 차 폭 × obs_scale' 이라 승용차 폭 = obs_w / obs_scale.
+    trim: 클립마다 장애물 자리를 차가 밟고 지나가지 않는 가장 긴 구간(이상주행 장면 포함, min_s 초 이상)만 씀."""
     import cv2
     out.mkdir(parents=True, exist_ok=True)
     _, obj = _load(cache)
@@ -209,7 +233,7 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
         obs_h = obs_height * r0.obs_w / obs_scale if (obstacle_png and obs_height) else None
         spr, al = (load_png_sprite(obstacle_png, r0.obs_w, obs_h) if obstacle_png else box_sprite(r0.obs_w)) if has_obs else (None, None)
         writer = cv2.VideoWriter(str(out / f"{vid}.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
-        vf, cuts, events, normals, clip_info, gt_rows, obs_box, missing = 0, [], [], [], [], [], None, []
+        vf, cuts, events, normals, clip_info, gt_rows, obs_box, missing, dropped = 0, [], [], [], [], [], None, [], []
         preview = None
         for cid in p.clip_id:
             frames = _frames(images / cid)
@@ -219,6 +243,14 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
             imgs = [cv2.imread(str(fp)) for _, fp in frames]
             imgs = [im if im.shape[1] == W and im.shape[0] == H else cv2.resize(im, (W, H)) for im in imgs]
             bg = np.median(np.stack(imgs[:: max(1, len(imgs) // 25)]), axis=0).astype(np.uint8)
+            if trim:                                   # 장애물 자리를 차가 밟고 지나가는 장면은 잘라냄 (A·B 똑같이)
+                keep = _clear_window([f for f, _ in frames], obj[obj.clip_id == cid], r0.obs_x, r0.obs_y, r0.obs_w,
+                                     min_frames=int(min_s * FPS))
+                if keep is None:
+                    dropped.append(cid)
+                    continue
+                frames = frames[keep[0]:keep[1]]
+                imgs = imgs[keep[0]:keep[1]]
             fmap = {fno: vf + k for k, (fno, _) in enumerate(frames)}
             if vf > 0:
                 cuts.append(vf)
@@ -248,7 +280,8 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
                                 point=[r0.obs_x, r0.obs_y], width_px=r0.obs_w,
                                 kind=Path(obstacle_png).stem if obstacle_png else "box",
                                 height_px=int(al.shape[0]) if has_obs else None),
-                  clips=clip_info, cuts=cuts, abnormal_events=events, normal_maneuvers=normals, missing_clips=missing)
+                  clips=clip_info, cuts=cuts, abnormal_events=events, normal_maneuvers=normals, missing_clips=missing,
+                  dropped_clips=dropped, trimmed=trim)
         (out / f"{vid}.json").write_text(json.dumps(gt, ensure_ascii=False, indent=1), encoding="utf-8")
         if preview is not None:
             if obs_box:
@@ -256,7 +289,8 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
             cv2.imwrite(str(out / f"{vid}_preview.jpg"), preview)
         index.append(dict(video_id=vid, type=r0.type, cctv_id=r0.cctv_id, frames=vf, seconds=vf / FPS,
                           abnormal_vehicles=len(events), normal_maneuvers=len(normals), missing=len(missing)))
-        print(f"{vid}: {vf / FPS:.1f}초, 이상주행 차 {len(events)}대, 장애물 {'있음' if has_obs else '없음'}", flush=True)
+        print(f"{vid}: {vf / FPS:.1f}초, 이상주행 차 {len(events)}대, 장애물 {'있음' if has_obs else '없음'}"
+              + (f", 뺀 클립 {len(dropped)}개" if dropped else ""), flush=True)
     pd.DataFrame(index).to_csv(out / "videos.csv", index=False, encoding="utf-8-sig")
 
 
@@ -389,8 +423,10 @@ def main() -> None:
     s.add_argument("--videos", type=int, default=2, help="카메라마다 종류별 영상 수")
     s.add_argument("--radius", type=float, default=0.08, help="같은 자리로 볼 반경 (화면 비율)")
     s.add_argument("--obs-scale", type=float, default=0.5, help="장애물 폭 = 주변 차 폭 × 이 값")
+    s.add_argument("--shift", action="store_true", help="(예전 방식) 정상 차가 덜 지나가는 자리로 장애물을 옆으로 옮김")
     r = sub.add_parser("render"); r.add_argument("plan_csv"); r.add_argument("images"); r.add_argument("cache"); r.add_argument("out")
     r.add_argument("--obstacle-png", default=None, help="장애물 사진(배경 투명 PNG). 없으면 종이 상자 그림")
+    r.add_argument("--no-trim", action="store_true", help="(예전 방식) 차가 장애물 자리를 지나가는 장면도 그대로 씀")
     r.add_argument("--obstacle-height", type=float, default=None,
                    help="PNG 장애물 높이 = 주변 승용차 폭 × 이 값 (0.4 ≈ 70cm 라바콘, 1.0 ≈ 1.8m). 없으면 폭 기준")
     c = sub.add_parser("score"); c.add_argument("gt_dir"); c.add_argument("runs")
@@ -398,7 +434,8 @@ def main() -> None:
     ln.add_argument("videos"); ln.add_argument("cache")
     a = ap.parse_args()
     if a.cmd == "plan":
-        df = plan(Path(a.cache), Path(a.available) if a.available else None, a.per_video, a.videos, a.radius, a.obs_scale)
+        df = plan(Path(a.cache), Path(a.available) if a.available else None, a.per_video, a.videos, a.radius, a.obs_scale,
+                  shift=a.shift)
         df.to_csv(a.out_csv, index=False, encoding="utf-8-sig")
         v = df.drop_duplicates("video_id")
         print(f"영상 {len(v)}개 계획 → {a.out_csv}")
@@ -406,7 +443,7 @@ def main() -> None:
         print("  카메라별:", v.cctv_id.value_counts().to_dict())
     elif a.cmd == "render":
         render(pd.read_csv(a.plan_csv, dtype={"cctv_id": str}), Path(a.images), Path(a.cache), Path(a.out),
-               Path(a.obstacle_png) if a.obstacle_png else None, a.obstacle_height)
+               Path(a.obstacle_png) if a.obstacle_png else None, a.obstacle_height, trim=not a.no_trim)
     elif a.cmd == "lanes":
         print(f"차선 설정 {write_lanes(Path(a.videos), Path(a.cache))}개 → {a.videos}")
     else:

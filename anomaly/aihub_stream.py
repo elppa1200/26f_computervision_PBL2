@@ -79,10 +79,14 @@ class TarZipStream:
                 continue
             name = longname or h[:100].rstrip(b"\0").decode("utf-8", "replace")
             longname = None
-            if typ in (b"0", b"\0") and re.search(r"\.zip(\.part\d+)?$", name, re.I):
+            # 묶음 조각 이름: X.zip, X.zip.part123, 나눠 압축한 X.z01, X.z01.part123
+            if typ in (b"0", b"\0") and re.search(r"\.(zip|z\d+)(\.part\d+)?$", name, re.I):
                 self.remain, self._pad = size, pad
                 self.members.append(name)
+                if len(self.members) == 1:
+                    print(f"  묶음 조각 찾음: {name}", flush=True)
                 return True
+            print(f"  (zip 조각이 아니라 건너뜀: {name}, {size / 1e9:.2f}GB)", flush=True)
             self._skip(size + pad)
 
     def read(self, n: int) -> bytes:
@@ -162,7 +166,35 @@ def iter_zip_entries(s, stats: dict):
                     if csize == 0xFFFFFFFF:
                         csize = struct.unpack("<Q", v[r:r + 8])[0]
                 q += 4 + hl
-        if flag & 0x8:                                          # 크기가 뒤에 적힌 방식: 이 도구로는 못 읽음
+        if flag & 0x8 and method == 8:                          # 크기가 뒤에 적힌 방식: 압축이 끝날 때까지 풀어 보며 읽음
+            del buf[:30 + nlen + elen]
+            d, parts, pos = zlib.decompressobj(-15), [], 0
+            try:
+                while not d.eof:
+                    if pos >= len(buf) and not need(len(buf) + 1):
+                        stats["truncated"] = name
+                        return
+                    chunk = bytes(buf[pos:])
+                    pos = len(buf)
+                    parts.append(d.decompress(chunk))
+            except zlib.error:
+                stats["resync"] += 1
+                if not resync(0):
+                    return
+                continue
+            del buf[:pos - len(d.unused_data)]
+            need(28)
+            off = 4 if bytes(buf[:4]) == b"PK\x07\x08" else 0      # 뒤에 적힌 crc·크기 (서명은 있을 수도 없을 수도)
+            crc = struct.unpack("<I", buf[off:off + 4])[0]
+            nxt = off + 12
+            for L in (8, 16):                                     # 크기 칸이 4바이트씩(8) 또는 ZIP64 8바이트씩(16)
+                if bytes(buf[off + 4 + L:off + 8 + L]) in (LFH_SIG, CDH_SIG, EOCD_SIG):
+                    nxt = off + 4 + L
+                    break
+            del buf[:nxt]
+            yield name, 0, crc, b"".join(parts)                  # 이미 푼 데이터
+            continue
+        if flag & 0x8:                                          # 크기가 뒤에 적힌 방식 + 압축 안 함: 못 읽음
             stats["unsupported"] += 1
             if not resync(4):
                 return
@@ -174,6 +206,21 @@ def iter_zip_entries(s, stats: dict):
         data = bytes(buf[start:start + csize])
         del buf[:start + csize]
         yield name, method, crc, data
+
+
+class _Limit:
+    """max_bytes 만큼 읽으면 끝난 것처럼 빈 바이트를 돌려준다 (큰 묶음의 앞부분만 받기)."""
+
+    def __init__(self, raw, max_bytes: int, stats: dict):
+        self.raw, self.left, self.stats = raw, max_bytes, stats
+
+    def read(self, k: int) -> bytes:
+        if self.left <= 0:
+            self.stats["stopped_at_limit"] = True
+            return b""
+        c = self.raw.read(min(k, self.left))
+        self.left -= len(c)
+        return c
 
 
 class _Progress:
@@ -189,22 +236,28 @@ class _Progress:
             dt = max(time.time() - self.t0, 1e-6)
             st = self.stats or {}
             print(f"  받음 {self.n / 1e9:.2f}GB ({self.n / dt / 1e6:.1f}MB/s) | 저장 {st.get('written', 0):,}장"
-                  f" 건너뜀 {st.get('existing', 0):,}장", flush=True)
+                  f" 건너뜀 {st.get('existing', 0):,}장 | 다른 클립·파일 {st.get('other', 0):,}"
+                  f" 못읽음 {st.get('unsupported', 0):,} 다시찾기 {st.get('resync', 0):,}"
+                  f" | 최근 파일 {st.get('last_name', '-')}", flush=True)
         return c
 
 
 def extract_stream(raw, out_dir: Path, jpg_quality: int | None = 95, clip_ids: set[str] | None = None,
-                   verbose: bool = True, names: set[str] | None = None) -> dict:
+                   verbose: bool = True, names: set[str] | None = None, max_bytes: int | None = None) -> dict:
     """tar 스트림(또는 파일)에서 이미지를 꺼내 OUT/클립ID/ 에 저장. 이미 있는 파일은 건너뜀.
     names 를 주면 파일 이름(확장자 뺀 것)이 그 안에 있는 것만 OUT/ 바로 아래에 저장 (클립 폴더 없이)."""
     import cv2
     import numpy as np
     out_dir.mkdir(parents=True, exist_ok=True)
-    stats = dict(written=0, existing=0, other=0, crc_error=0, resync=0, unsupported=0, truncated=None, reached_end=False)
+    stats = dict(written=0, existing=0, other=0, crc_error=0, resync=0, unsupported=0, truncated=None, reached_end=False,
+                 stopped_at_limit=False)
+    if max_bytes:
+        raw = _Limit(raw, max_bytes, stats)
     if verbose:
         raw = _Progress(raw)
         raw.stats = stats
     for name, method, crc, data in iter_zip_entries(TarZipStream(raw), stats):
+        stats["last_name"] = name[-60:]
         m = _IMG.search(name.replace("\\", "/"))
         fname = Path(name.replace("\\", "/")).name
         if not m or (clip_ids is not None and m.group(1) not in clip_ids)                 or (names is not None and Path(fname).stem not in names):
@@ -234,7 +287,7 @@ def extract_stream(raw, out_dir: Path, jpg_quality: int | None = 95, clip_ids: s
 
 
 def download(out_dir: Path, dataset: int, filekey: int, key: str, jpg_quality: int | None, retries: int,
-             clip_ids: set[str] | None = None, names: set[str] | None = None) -> dict:
+             clip_ids: set[str] | None = None, names: set[str] | None = None, max_bytes: int | None = None) -> dict:
     """받으면서 꺼내기. 끊기면 처음부터 다시 받되(서버가 이어받기 미지원) 이미 저장한 이미지는 건너뜀."""
     import urllib.error
     import urllib.request
@@ -251,7 +304,7 @@ def download(out_dir: Path, dataset: int, filekey: int, key: str, jpg_quality: i
                 if "json" in ctype or "text" in ctype:
                     print("서버 응답:", r.read(2000).decode("utf-8", "replace"))
                     return {}
-                st = extract_stream(r, out_dir, jpg_quality, clip_ids, names=names)
+                st = extract_stream(r, out_dir, jpg_quality, clip_ids, names=names, max_bytes=max_bytes)
         except urllib.error.HTTPError as e:
             print(f"다운로드 실패 (HTTP {e.code}):", e.read(2000).decode("utf-8", "replace"))
             return {}
@@ -260,7 +313,7 @@ def download(out_dir: Path, dataset: int, filekey: int, key: str, jpg_quality: i
             continue
         total = st
         print(f"  이번 시도: 저장 {st['written']:,}장, 건너뜀 {st['existing']:,}장, 끝까지 받음 {st['reached_end']}")
-        if st["reached_end"]:
+        if st["reached_end"] or st.get("stopped_at_limit"):
             break
     return total or {}
 
@@ -287,22 +340,29 @@ def main() -> None:
     d.add_argument("--retries", type=int, default=30, help="끊겼을 때 다시 받을 횟수")
     f = sub.add_parser("file", help="이미 받은(받다 만) tar 에서 꺼내기")
     f.add_argument("tar"); f.add_argument("out")
+    d.add_argument("--max-gb", type=float, default=None, help="이만큼(GB) 받으면 멈춤 (큰 묶음의 앞부분만)")
     for p in (d, f):
+        p.add_argument("--clips", default=None, help="이 클립들만 꺼냄 (클립ID 한 줄에 하나인 txt)")
         p.add_argument("--jpg", type=int, default=95, help="JPG 품질 (0이면 원본 PNG 그대로)")
         p.add_argument("--clips-csv", default=None, help="clips.csv 경로 (완전한 클립 수 세기용)")
     a = ap.parse_args()
     out = Path(a.out)
     jpg = a.jpg or None
+    clip_ids = None
+    if a.clips:
+        clip_ids = {l.strip() for l in Path(a.clips).read_text(encoding="utf-8").splitlines() if l.strip()}
+        print(f"꺼낼 클립 후보 {len(clip_ids):,}개")
     t0 = time.time()
     if a.cmd == "download":
         key = os.environ.get("AIHUB_KEY")
         if not key:
             import getpass
             key = getpass.getpass("AI Hub API 키 (입력해도 화면에 안 보임): ").strip()
-        st = download(out, a.dataset, a.filekey, key, jpg, a.retries)
+        st = download(out, a.dataset, a.filekey, key, jpg, a.retries, clip_ids,
+                      max_bytes=int(a.max_gb * 1e9) if a.max_gb else None)
     else:
         with open(a.tar, "rb") as fh:
-            st = extract_stream(fh, out, jpg)
+            st = extract_stream(fh, out, jpg, clip_ids)
     print(f"\n끝 ({(time.time() - t0) / 60:.1f}분): {st}")
     if out.exists():
         df = summarize_folder(out, a.clips_csv)

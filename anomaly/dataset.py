@@ -344,10 +344,11 @@ class AbnormalDrivingDataset:
                     width=width, height=height, meta=meta, frames=frames)
 
     # 요약과 분할 -----------------------------------------------------------
-    def summary(self, limit: int | None = None) -> pd.DataFrame:
-        """클립별 한 줄 요약. 메타정보는 첫 프레임만 읽어서 빠르게 만든다."""
+    def summary(self, limit: int | None = None, ids: list[str] | None = None) -> pd.DataFrame:
+        """클립별 한 줄 요약. 메타정보는 첫 프레임만 읽어서 빠르게 만든다. ids 를 주면 그 클립만."""
         rows = []
-        for k, (cid, names) in enumerate(self._clips.items()):
+        items = [(c, self._clips[c]) for c in ids if c in self._clips] if ids is not None else self._clips.items()
+        for k, (cid, names) in enumerate(items):
             if limit is not None and k >= limit:
                 break
             j = self.src.read(names[0])
@@ -390,12 +391,15 @@ class AbnormalDrivingDataset:
 # ---------------------------------------------------------------------------
 # 캐시 내보내기: JSON 21만 개를 표 몇 장으로 압축해 두면 이후 분석이 수 초로 끝난다
 # ---------------------------------------------------------------------------
-def export_tables(ds: AbnormalDrivingDataset, out_dir: str | Path, limit: int | None = None) -> None:
+def export_tables(ds: AbnormalDrivingDataset, out_dir: str | Path, limit: int | None = None,
+                  only: list[str] | None = None) -> None:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     obj_parts, lane_parts = [], []
     t0 = time.time()
-    ids = ds.clip_ids[:limit] if limit else ds.clip_ids
+    keep = set(only) if only is not None else None
+    ids = [c for c in ds.clip_ids if c in keep] if keep is not None else ds.clip_ids
+    ids = ids[:limit] if limit else ids
     for k, cid in enumerate(ids, 1):
         clip = ds.load_clip(cid)
         obj_parts.append(clip.objects_df())
@@ -404,7 +408,7 @@ def export_tables(ds: AbnormalDrivingDataset, out_dir: str | Path, limit: int | 
             print(f"  {k}/{len(ids)} 클립 ({time.time() - t0:.0f}s)")
     pd.concat(obj_parts, ignore_index=True).to_parquet(out / "objects.parquet", index=False)
     pd.concat(lane_parts, ignore_index=True).to_parquet(out / "lanes.parquet", index=False)
-    summ = ds.summary(limit=limit)
+    summ = ds.summary(ids=ids)
     summ.to_csv(out / "clips.csv", index=False, encoding="utf-8-sig")
     print(f"저장 완료: {out} (objects / lanes / clips)")
 
@@ -432,6 +436,7 @@ def main() -> None:
     ap.add_argument("--summary", action="store_true", help="클립 통계 출력 (+ clips_summary.csv 저장)")
     ap.add_argument("--export", metavar="OUT_DIR", help="objects/lanes/clips 표로 캐시 저장")
     ap.add_argument("--limit", type=int, help="앞에서 N개 클립만 (테스트용)")
+    ap.add_argument("--clips", default=None, help="--export 때 이 클립들만 (클립ID 한 줄에 하나인 txt, 또는 이미지 폴더)")
     args = ap.parse_args()
 
     ds = AbnormalDrivingDataset(args.src)
@@ -443,7 +448,12 @@ def main() -> None:
         split = AbnormalDrivingDataset.split_by_cctv(s)
         print("\n[CCTV 단위 분할]", {k: len(v) for k, v in split.items()})
     if args.export:
-        export_tables(ds, args.export, limit=args.limit)
+        only = None
+        if args.clips:
+            cp = Path(args.clips)
+            only = sorted(d.name for d in cp.iterdir() if d.is_dir()) if cp.is_dir() else [l.strip() for l in cp.read_text(encoding="utf-8").splitlines() if l.strip()]
+            print(f"내보낼 클립 {len(only):,}개")
+        export_tables(ds, args.export, limit=args.limit, only=only)
 
 
 if __name__ == "__main__":
