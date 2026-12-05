@@ -158,8 +158,12 @@ def load_png_sprite(path: Path, w: float, h: float | None = None) -> tuple[np.nd
 
 
 def paste(frame: np.ndarray, bg: np.ndarray, spr: np.ndarray, alpha: np.ndarray, cx: float, by: float,
-          diff_thr: int = 28) -> tuple[int, int, int, int]:
-    """밑변 가운데가 (cx, by)에 오게 붙인다. 배경과 달라진 곳(=지나가는 차)에는 안 붙여서 차가 상자를 가리게."""
+          diff_thr: int = 28, cars=None) -> tuple[int, int, int, int]:
+    """밑변 가운데가 (cx, by)에 오게 붙인다. 배경과 달라진 곳(=지나가는 차)에는 안 붙여서 차가 상자를 가리게.
+    cars: 이 프레임의 라벨 차 상자 [(x1,y1,x2,y2), ...]. 주면 차 상자 안에서만 가린다.
+    (배경은 클립 전체 프레임의 중앙값이라, 그 자리에 차가 오래 서 있거나 화면이 흔들린 클립에서는
+     차가 없는데도 배경과 달라 보여 장애물이 통째로 지워졌다. 개발용 A 영상 프레임 18%에서 절반 넘게 지워졌는데
+     차 상자가 실제로 겹친 프레임은 9% 였음.)"""
     import cv2
     H, W = frame.shape[:2]
     h, w = alpha.shape
@@ -175,6 +179,11 @@ def paste(frame: np.ndarray, bg: np.ndarray, spr: np.ndarray, alpha: np.ndarray,
         sub = al[ay1 - ly:ay2 - ly, ax1 - lx:ax2 - lx].copy()
         fg = np.abs(frame[ay1:ay2, ax1:ax2].astype(int) - bg[ay1:ay2, ax1:ax2].astype(int)).max(2) > diff_thr
         fg = cv2.dilate(fg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        if cars is not None:
+            inc = np.zeros_like(fg)
+            for bx1, by1, bx2, by2 in cars:
+                inc[max(0, int(by1) - ay1):max(0, int(np.ceil(by2)) - ay1), max(0, int(bx1) - ax1):max(0, int(np.ceil(bx2)) - ax1)] = True
+            fg &= inc
         sub[fg] = 0
         src = img[ay1 - ly:ay2 - ly, ax1 - lx:ax2 - lx].astype(np.float32)
         dst = frame[ay1:ay2, ax1:ax2].astype(np.float32)
@@ -256,9 +265,10 @@ def render(plan_df: pd.DataFrame, images: Path, cache: Path, out: Path, obstacle
             if vf > 0:
                 cuts.append(vf)
             clip_info.append(dict(clip_id=cid, start=vf, n_frames=len(frames)))
+            cars = obj[obj.clip_id == cid].groupby("frame")[["x1", "y1", "x2", "y2"]].apply(lambda d: d.values.tolist()).to_dict()
             for k, im in enumerate(imgs):
                 if has_obs:
-                    obs_box = paste(im, bg, spr, al, r0.obs_x, r0.obs_y)
+                    obs_box = paste(im, bg, spr, al, r0.obs_x, r0.obs_y, cars=cars.get(frames[k][0], []))
                 writer.write(im)
                 if preview is None and k == len(imgs) // 2:
                     preview = im.copy()
