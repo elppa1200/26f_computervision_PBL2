@@ -15,6 +15,14 @@ main 의 scan_roi 는 경보 구역을 잘라 장애물 모델에 기본 입력 
    경보 구역에는 차가 많은데 장애물 모델이 차 일부를 장애물로 잘못 잡는 경우가 있다.
    차량 추적기가 차라고 한 자리는 '도로 위 장애물'이 아니므로 뺀다.
    (장애물 상자 넓이의 절반 이상이 어떤 차 상자 안에 있으면 버림)
+
+3) 같은 자리에서 여러 번 잡혀야 장애물로 인정 (--obstacle-persist K)
+   도로 위 장애물은 움직이지 않으므로 같은 자리에서 계속 보여야 한다. 원래는 한 번(한 프레임)만 잡혀도 경보.
+   개발용 영상(학습용 Training 클립, 시험 영상과 다름)에서 라바콘 둘레를 매 프레임 검사해 보니
+   진짜 라바콘은 같은 자리에서 대부분 프레임에 잡히고(카메라 009 40~60%, 109 97%),
+   헛검출은 대부분 1~2 프레임만 나왔다 사라졌다.
+   그래서 최근 --obstacle-persist-sec 초(기본 1.5초 = main 경보 구역 검사 시간) 안의 서로 다른 검사 프레임 중
+   K 번 이상 같은 자리(상자 크기 또는 10px 안)에 잡힌 것만 장애물로 본다. K=1 이면 원래와 같다.
 """
 
 from __future__ import annotations
@@ -28,13 +36,17 @@ def _inside_ratio(b, v) -> float:
     return ix * iy / area
 
 
-def make_scan_roi(imgsz=None, vehicle_boxes=None, on_vehicle: float = 0.5):
+def make_scan_roi(imgsz=None, vehicle_boxes=None, on_vehicle: float = 0.5,
+                  persist: int = 1, now=None, persist_sec: float = 1.5):
     """main scan_roi(model, frame, rect, hazard_ids, conf, device) 와 같은 모양의 함수를 만든다.
-    imgsz: None 이면 main 과 같은 입력 크기, 숫자 하나 또는 여러 개(목록·'640,1280')면 그 크기들로 모두 검사해서 합친다. vehicle_boxes: 지금 프레임의 차 상자 [(x1,y1,x2,y2), ...] 를 돌려주는 함수."""
+    imgsz: None 이면 main 과 같은 입력 크기, 숫자 하나 또는 여러 개(목록·'640,1280')면 그 크기들로 모두 검사해서 합친다. vehicle_boxes: 지금 프레임의 차 상자 [(x1,y1,x2,y2), ...] 를 돌려주는 함수.
+    persist: 같은 자리에서 몇 번(서로 다른 검사 프레임) 잡혀야 인정할지. now: (지금 프레임 번호, fps) 를 돌려주는 함수 (persist>1 일 때 필요)."""
 
     if isinstance(imgsz, str):
         imgsz = [int(v) for v in imgsz.split(",") if v.strip()]
     sizes = [None] if not imgsz else ([imgsz] if isinstance(imgsz, int) else list(imgsz))
+
+    history: list[tuple[int, float, float]] = []                # (검사 프레임, 중심 x, 중심 y)
 
     def scan_roi(model, frame, rect, hazard_ids, conf, device):
         x1, y1, x2, y2 = rect
@@ -45,7 +57,21 @@ def make_scan_roi(imgsz=None, vehicle_boxes=None, on_vehicle: float = 0.5):
         out = []
         for sz in sizes:
             out += _detect(model, crop, x1, y1, hazard_ids, conf, device, sz, vb, on_vehicle)
-        return out
+        if persist <= 1:
+            return out
+        f, fps = now()
+        if history and history[-1][0] > f:                     # 새 영상 시작 (프레임 번호가 줄어듦)
+            history.clear()
+        history[:] = [h for h in history if f - h[0] <= persist_sec * fps]
+        kept = []
+        for o in out:
+            bx1, by1, bx2, by2 = o["box"]
+            cx, cy, rad = (bx1 + bx2) / 2, (by1 + by2) / 2, max(10, bx2 - bx1, by2 - by1)
+            seen = {h[0] for h in history if h[0] != f and abs(h[1] - cx) <= rad and abs(h[2] - cy) <= rad}
+            if len(seen) + 1 >= persist:
+                kept.append(o)
+        history.extend((f, (o["box"][0] + o["box"][2]) / 2, (o["box"][1] + o["box"][3]) / 2) for o in out)
+        return kept
 
     return scan_roi
 

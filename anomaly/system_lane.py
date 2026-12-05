@@ -38,6 +38,9 @@ def main() -> None:
     ap.add_argument("--obstacle-imgsz", default=None,
                     help="경보 구역을 장애물 모델에 넣는 입력 크기 (기본: main 과 같음). 640,1280 = 원래 크기와 확대 둘 다 검사해서 작은 물체도 찾기 (anomaly/obstacle_zoom.py)")
     ap.add_argument("--drop-on-vehicles", action="store_true", help="추적 중인 차 위에 나온 장애물은 버림 (anomaly/obstacle_zoom.py)")
+    ap.add_argument("--obstacle-persist", type=int, default=1,
+                    help="같은 자리에서 몇 번 잡혀야 장애물로 인정할지 (기본 1 = main 과 같음, anomaly/obstacle_zoom.py 3번 설명)")
+    ap.add_argument("--obstacle-persist-sec", type=float, default=1.5, help="위 횟수를 세는 최근 시간(초)")
     ap.add_argument("--tracker", default=None,
                     help="차 따라가기(ByteTrack) 설정 파일. 예: anomaly/bytetrack_cctv.yaml (국도 CCTV 10fps·작은 차용, 파일 안 설명 참고)")
     a, rest = ap.parse_known_args()
@@ -52,6 +55,7 @@ def main() -> None:
 
     MainMotion = ds.MotionRuleDetector                          # main 원래 속도 규칙 (그대로 함께 돌림)
     now_boxes: list = []                                        # 지금 프레임의 차 상자
+    now_frame = [0, 30.0]                                       # 지금 프레임 번호, fps (장애물 반복 확인용)
 
     class LanePlusMotion:
         """main 의 MotionRuleDetector 와 같은 모양: (fps, (w, h)) 로 만들고 update(frame, boxes) → 이벤트 목록.
@@ -67,6 +71,7 @@ def main() -> None:
         def update(self, frame_idx: int, boxes) -> list[dict]:
             boxes = list(boxes)
             now_boxes[:] = [b[1:] for b in boxes]               # 장애물 검사에서 '차 위 장애물' 거를 때 씀
+            now_frame[:] = [frame_idx, self.fps]
             events = self.main.update(frame_idx, boxes)
             k = max(i for i, s in enumerate(segments) if s["start"] <= frame_idx) if frame_idx >= segments[0]["start"] else 0
             pending = []
@@ -92,8 +97,9 @@ def main() -> None:
                 kw["tracker"] = tracker
             return _track(self, *args, **kw)
         Model.track = track
-    if a.obstacle_imgsz or a.drop_on_vehicles:                  # 장애물 검사도 CCTV 에 맞게 (obstacle_zoom.py 설명 참고)
-        ds.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: now_boxes) if a.drop_on_vehicles else None)
+    if a.obstacle_imgsz or a.drop_on_vehicles or a.obstacle_persist > 1:   # 장애물 검사도 CCTV 에 맞게 (obstacle_zoom.py 설명 참고)
+        ds.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: now_boxes) if a.drop_on_vehicles else None,
+                                    persist=a.obstacle_persist, now=lambda: tuple(now_frame), persist_sec=a.obstacle_persist_sec)
     ds.EVENT_LABEL.update({"lane_change": "LANE", "solid_cross": "SOLID", "multi_lane_change": "MULTI",
                            "lane_swerve": "L-SWERVE", "lane_hard_brake": "L-BRAKE", "lane_stop": "L-STOP"})
     if "--anomaly-types" not in rest:                           # main 기본 종류 + 내 판정기의 기본 보고 종류 (예전에 정한 그대로)
