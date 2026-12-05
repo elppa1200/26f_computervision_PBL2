@@ -182,6 +182,7 @@ def main() -> None:
     ap.add_argument("--drop-on-vehicles", action="store_true", help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
     ap.add_argument("--obstacle-persist", type=int, default=1, help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
     ap.add_argument("--obstacle-persist-sec", type=float, default=1.5)
+    ap.add_argument("--recheck-vehicles", action="store_true", help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
     ap.add_argument("--obstacle-model", default=None, help="장애물 모델 .pt (기본: main 의 obstacle_best.pt)")
     ap.add_argument("--tracker", default=None, help="system_lane 과 같게 받기만 함 (관문 시험은 실행 결과·정답을 다시 읽어서 안 씀)")
     ap.add_argument("--only", default=None, help="이 글자로 시작하는 영상만 (시험용)")
@@ -192,12 +193,14 @@ def main() -> None:
     import detect_system as sysmod                        # main 코드 그대로 불러옴
     from ultralytics import YOLO
     obs_model = YOLO(a.obstacle_model or str(system / "obstacle_best.pt"))
-    if a.obstacle_imgsz or a.drop_on_vehicles or a.obstacle_persist > 1:
+    if a.obstacle_imgsz or a.drop_on_vehicles or a.obstacle_persist > 1 or a.recheck_vehicles:
         from .obstacle_zoom import make_scan_roi
+        vmodel = YOLO(str(system / "yolov8m.pt")) if a.recheck_vehicles else None
         sysmod.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: _NOW_BOXES) if a.drop_on_vehicles else None,
-                                        persist=a.obstacle_persist, now=lambda: tuple(_NOW_FRAME), persist_sec=a.obstacle_persist_sec)
+                                        persist=a.obstacle_persist, now=lambda: tuple(_NOW_FRAME), persist_sec=a.obstacle_persist_sec,
+                                        vehicle_model=vmodel)
         print("장애물 검사 변경: 입력 크기", a.obstacle_imgsz or "그대로", "| 차 위 장애물 버림" if a.drop_on_vehicles else "",
-              f"| 같은 자리 {a.obstacle_persist}번 이상" if a.obstacle_persist > 1 else "")
+              f"| 같은 자리 {a.obstacle_persist}번 이상" if a.obstacle_persist > 1 else "", "| 둘레 차 다시 보기" if a.recheck_vehicles else "")
     ids = sysmod.pick_class_ids(obs_model.names, a.obstacle_classes, exclude=sysmod.IGNORE_OBSTACLE_KW)
     print("장애물 모델 위험 클래스:", [obs_model.names[i] for i in sorted(ids)])
 

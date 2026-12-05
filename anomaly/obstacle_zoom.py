@@ -23,6 +23,12 @@ main 의 scan_roi 는 경보 구역을 잘라 장애물 모델에 기본 입력 
    헛검출은 대부분 1~2 프레임만 나왔다 사라졌다.
    그래서 최근 --obstacle-persist-sec 초(기본 1.5초 = main 경보 구역 검사 시간) 안의 서로 다른 검사 프레임 중
    K 번 이상 같은 자리(상자 크기 또는 10px 안)에 잡힌 것만 장애물로 본다. K=1 이면 원래와 같다.
+
+4) 장애물 후보 둘레를 확대해서 차가 있는지 다시 보기 (--recheck-vehicles)
+   2) 는 차 추적기가 찾은 차만 알아서, 멀리 있는 작은 차(추적기가 놓친 차)는 장애물로 남았다.
+   후보가 나왔을 때만 그 둘레(후보 크기 4배, 최소 64px)를 잘라 차 검출 모델(main 의 yolov8m, 같은 차 종류·신뢰도 0.15)에
+   확대해 넣고, 후보 넓이의 절반 이상이 차 상자 안이면 버린다. 2) 를 작은 차까지 넓힌 것.
+   (개발용 B_109 헛경보의 먼 차는 걸러지고, 개발용 A 영상 진짜 라바콘 54 프레임은 하나도 안 버려짐을 확인)
 """
 
 from __future__ import annotations
@@ -37,10 +43,11 @@ def _inside_ratio(b, v) -> float:
 
 
 def make_scan_roi(imgsz=None, vehicle_boxes=None, on_vehicle: float = 0.5,
-                  persist: int = 1, now=None, persist_sec: float = 1.5):
+                  persist: int = 1, now=None, persist_sec: float = 1.5, vehicle_model=None, vehicle_conf: float = 0.15):
     """main scan_roi(model, frame, rect, hazard_ids, conf, device) 와 같은 모양의 함수를 만든다.
     imgsz: None 이면 main 과 같은 입력 크기, 숫자 하나 또는 여러 개(목록·'640,1280')면 그 크기들로 모두 검사해서 합친다. vehicle_boxes: 지금 프레임의 차 상자 [(x1,y1,x2,y2), ...] 를 돌려주는 함수.
-    persist: 같은 자리에서 몇 번(서로 다른 검사 프레임) 잡혀야 인정할지. now: (지금 프레임 번호, fps) 를 돌려주는 함수 (persist>1 일 때 필요)."""
+    persist: 같은 자리에서 몇 번(서로 다른 검사 프레임) 잡혀야 인정할지. now: (지금 프레임 번호, fps) 를 돌려주는 함수 (persist>1 일 때 필요).
+    vehicle_model: 주면 후보 둘레를 확대해 차가 있으면 버림 (4번 설명)."""
 
     if isinstance(imgsz, str):
         imgsz = [int(v) for v in imgsz.split(",") if v.strip()]
@@ -57,6 +64,8 @@ def make_scan_roi(imgsz=None, vehicle_boxes=None, on_vehicle: float = 0.5,
         out = []
         for sz in sizes:
             out += _detect(model, crop, x1, y1, hazard_ids, conf, device, sz, vb, on_vehicle)
+        if vehicle_model is not None and out:
+            out = [o for o in out if not _car_around(vehicle_model, frame, o["box"], vehicle_conf, device, on_vehicle)]
         if persist <= 1:
             return out
         f, fps = now()
@@ -74,6 +83,23 @@ def make_scan_roi(imgsz=None, vehicle_boxes=None, on_vehicle: float = 0.5,
         return kept
 
     return scan_roi
+
+
+VEHICLE_CLASSES = [2, 3, 5, 7]    # COCO: car, motorcycle, bus, truck (main 과 같음)
+
+
+def _car_around(vmodel, frame, box, conf, device, on_vehicle) -> bool:
+    """후보 상자 둘레를 잘라 확대해서 차 검출 → 후보 넓이의 on_vehicle 이상이 어떤 차 상자 안이면 True."""
+    H, W = frame.shape[:2]
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    side = max(64, 4 * max(box[2] - box[0], box[3] - box[1]))
+    x1, y1 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+    x2, y2 = int(min(W, cx + side / 2)), int(min(H, cy + side / 2))
+    res = vmodel.predict(frame[y1:y2, x1:x2], classes=VEHICLE_CLASSES, conf=conf, imgsz=320, device=device,
+                         half=device != "cpu", verbose=False)[0]
+    if res.boxes is None:
+        return False
+    return any(_inside_ratio(box, (a + x1, b + y1, c + x1, d + y1)) >= on_vehicle for a, b, c, d in res.boxes.xyxy.tolist())
 
 
 def _detect(model, crop, x1, y1, hazard_ids, conf, device, sz, vb, on_vehicle) -> list[dict]:
