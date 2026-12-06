@@ -1,0 +1,13 @@
+﻿video_id,type,경보수,장애물,맞음,엉뚱한경보,경보까지_초
+A_009_1280_00,A,0,True,False,False,
+A_009_1280_01,A,0,True,False,False,
+A_072_1280_00,A,0,True,False,False,
+A_072_1280_01,A,1,True,True,False,2.5
+A_109_1920_00,A,0,True,False,False,
+A_109_1920_01,A,3,True,True,False,6.3
+B_009_1280_02,B,0,False,False,False,
+B_009_1280_03,B,0,False,False,False,
+B_072_1280_02,B,1,False,False,True,
+B_072_1280_03,B,1,False,False,True,
+B_109_1920_02,B,2,False,False,True,
+B_109_1920_03,B,1,False,False,True,
