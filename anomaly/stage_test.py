@@ -62,6 +62,7 @@ def _gt_events(gt: dict, objs: pd.DataFrame) -> dict[int, list[tuple[str, float,
 
 _NOW_BOXES: list = []
 _NOW_FRAME: list = [0, 10.0]
+_MASK_SEGS: list = []                                         # 지금 영상의 바닥 표시 가림 구간
 
 
 def replay(gt: dict, objs: pd.DataFrame, sysmod, a, obs=None, video: Path | None = None,
@@ -183,6 +184,7 @@ def main() -> None:
     ap.add_argument("--obstacle-persist", type=int, default=1, help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
     ap.add_argument("--obstacle-persist-sec", type=float, default=1.5)
     ap.add_argument("--recheck-vehicles", action="store_true", help="system_lane 과 같게 (anomaly/obstacle_zoom.py)")
+    ap.add_argument("--static-mask", default=None, help="AUTO = 영상마다 VIDEOS/영상ID_mask.json (anomaly/static_mask.py)")
     ap.add_argument("--obstacle-model", default=None, help="장애물 모델 .pt (기본: main 의 obstacle_best.pt)")
     ap.add_argument("--tracker", default=None, help="system_lane 과 같게 받기만 함 (관문 시험은 실행 결과·정답을 다시 읽어서 안 씀)")
     ap.add_argument("--only", default=None, help="이 글자로 시작하는 영상만 (시험용)")
@@ -193,14 +195,15 @@ def main() -> None:
     import detect_system as sysmod                        # main 코드 그대로 불러옴
     from ultralytics import YOLO
     obs_model = YOLO(a.obstacle_model or str(system / "obstacle_best.pt"))
-    if a.obstacle_imgsz or a.drop_on_vehicles or a.obstacle_persist > 1 or a.recheck_vehicles:
+    if a.obstacle_imgsz or a.drop_on_vehicles or a.obstacle_persist > 1 or a.recheck_vehicles or a.static_mask:
         from .obstacle_zoom import make_scan_roi
         vmodel = YOLO(str(system / "yolov8m.pt")) if a.recheck_vehicles else None
         sysmod.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: _NOW_BOXES) if a.drop_on_vehicles else None,
                                         persist=a.obstacle_persist, now=lambda: tuple(_NOW_FRAME), persist_sec=a.obstacle_persist_sec,
-                                        vehicle_model=vmodel)
+                                        vehicle_model=vmodel,
+                                        static_mask=(lambda: __import__("anomaly.static_mask", fromlist=["x"]).boxes_at(_MASK_SEGS, _NOW_FRAME[0])) if a.static_mask else None)
         print("장애물 검사 변경: 입력 크기", a.obstacle_imgsz or "그대로", "| 차 위 장애물 버림" if a.drop_on_vehicles else "",
-              f"| 같은 자리 {a.obstacle_persist}번 이상" if a.obstacle_persist > 1 else "", "| 둘레 차 다시 보기" if a.recheck_vehicles else "")
+              f"| 같은 자리 {a.obstacle_persist}번 이상" if a.obstacle_persist > 1 else "", "| 둘레 차 다시 보기" if a.recheck_vehicles else "", "| 바닥 표시 가림" if a.static_mask else "")
     ids = sysmod.pick_class_ids(obs_model.names, a.obstacle_classes, exclude=sysmod.IGNORE_OBSTACLE_KW)
     print("장애물 모델 위험 클래스:", [obs_model.names[i] for i in sorted(ids)])
 
@@ -211,6 +214,10 @@ def main() -> None:
             continue
         vid = gt["video_id"]
         objs = pd.read_parquet(videos / f"{vid}_objects.parquet")
+        if a.static_mask:
+            from .static_mask import load
+            mp = videos / f"{vid}_mask.json" if a.static_mask == "AUTO" else Path(a.static_mask)
+            _MASK_SEGS[:] = load(mp) if mp.exists() else []
         row = dict(video_id=vid, type=gt["type"], 장애물=_obstacle_center(gt) is not None,
                    정답이상주행차=len(gt["abnormal_events"]))
         g1 = gate1(gt, runs / vid)

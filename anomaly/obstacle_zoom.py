@@ -29,6 +29,10 @@ main 의 scan_roi 는 경보 구역을 잘라 장애물 모델에 기본 입력 
    후보가 나왔을 때만 그 둘레(후보 크기 4배, 최소 64px)를 잘라 차 검출 모델(main 의 yolov8m, 같은 차 종류·신뢰도 0.15)에
    확대해 넣고, 후보 넓이의 절반 이상이 차 상자 안이면 버린다. 2) 를 작은 차까지 넓힌 것.
    (개발용 B_109 헛경보의 먼 차는 걸러지고, 개발용 A 영상 진짜 라바콘 54 프레임은 하나도 안 버려짐을 확인)
+
+5) 바닥 표시 가리기 (--static-mask, anomaly/static_mask.py)
+   도로에 칠한 글자·차선은 움직이지 않아서 3) 을 통과한다. 평소 화면에서 늘 잡히는 자리를 미리 가림 영역으로 만들어 두고,
+   장애물 후보 가운데가 그 안이면 버린다.
 """
 
 from __future__ import annotations
@@ -43,11 +47,13 @@ def _inside_ratio(b, v) -> float:
 
 
 def make_scan_roi(imgsz=None, vehicle_boxes=None, on_vehicle: float = 0.5,
-                  persist: int = 1, now=None, persist_sec: float = 1.5, vehicle_model=None, vehicle_conf: float = 0.15):
+                  persist: int = 1, now=None, persist_sec: float = 1.5, vehicle_model=None, vehicle_conf: float = 0.15,
+                  static_mask=None):
     """main scan_roi(model, frame, rect, hazard_ids, conf, device) 와 같은 모양의 함수를 만든다.
     imgsz: None 이면 main 과 같은 입력 크기, 숫자 하나 또는 여러 개(목록·'640,1280')면 그 크기들로 모두 검사해서 합친다. vehicle_boxes: 지금 프레임의 차 상자 [(x1,y1,x2,y2), ...] 를 돌려주는 함수.
     persist: 같은 자리에서 몇 번(서로 다른 검사 프레임) 잡혀야 인정할지. now: (지금 프레임 번호, fps) 를 돌려주는 함수 (persist>1 일 때 필요).
-    vehicle_model: 주면 후보 둘레를 확대해 차가 있으면 버림 (4번 설명)."""
+    vehicle_model: 주면 후보 둘레를 확대해 차가 있으면 버림 (4번 설명).
+    static_mask: 지금 프레임의 가림 상자 목록을 돌려주는 함수 (5번 설명)."""
 
     if isinstance(imgsz, str):
         imgsz = [int(v) for v in imgsz.split(",") if v.strip()]
@@ -64,6 +70,10 @@ def make_scan_roi(imgsz=None, vehicle_boxes=None, on_vehicle: float = 0.5,
         out = []
         for sz in sizes:
             out += _detect(model, crop, x1, y1, hazard_ids, conf, device, sz, vb, on_vehicle)
+        if static_mask is not None and out:
+            from .static_mask import masked
+            mb = static_mask()
+            out = [o for o in out if not masked(o["box"], mb)]
         if vehicle_model is not None and out:
             out = [o for o in out if not _car_around(vehicle_model, frame, o["box"], vehicle_conf, device, on_vehicle)]
         if persist <= 1:

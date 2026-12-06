@@ -31,6 +31,15 @@ from .obstacle_zoom import make_scan_roi
 from .online import DEFAULT_REPORT, AnomalyDetector, lanes_from_config
 
 
+def _mask_fn(path, now_frame):
+    """가림 영역 JSON → 지금 프레임의 가림 상자를 돌려주는 함수 (없으면 None)."""
+    if not path:
+        return None
+    from .static_mask import boxes_at, load
+    segs = load(path)
+    return lambda: boxes_at(segs, now_frame[0])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--system", required=True, help="main 을 받은 폴더 (detect_system.py 가 있는 곳)")
@@ -42,6 +51,8 @@ def main() -> None:
                     help="같은 자리에서 몇 번 잡혀야 장애물로 인정할지 (기본 1 = main 과 같음, anomaly/obstacle_zoom.py 3번 설명)")
     ap.add_argument("--recheck-vehicles", action="store_true",
                     help="장애물 후보 둘레를 확대해 차가 있으면 버림 (멀리 있는 작은 차, anomaly/obstacle_zoom.py 4번 설명)")
+    ap.add_argument("--static-mask", default=None,
+                    help="바닥 표시 가림 영역 JSON (anomaly/static_mask.py 로 평소 화면에서 만든 것)")
     ap.add_argument("--obstacle-persist-sec", type=float, default=1.5, help="위 횟수를 세는 최근 시간(초)")
     ap.add_argument("--tracker", default=None,
                     help="차 따라가기(ByteTrack) 설정 파일. 예: anomaly/bytetrack_cctv.yaml (국도 CCTV 10fps·작은 차용, 파일 안 설명 참고)")
@@ -99,14 +110,14 @@ def main() -> None:
                 kw["tracker"] = tracker
             return _track(self, *args, **kw)
         Model.track = track
-    if a.obstacle_imgsz or a.drop_on_vehicles or a.obstacle_persist > 1 or a.recheck_vehicles:   # 장애물 검사도 CCTV 에 맞게 (obstacle_zoom.py 설명 참고)
+    if a.obstacle_imgsz or a.drop_on_vehicles or a.obstacle_persist > 1 or a.recheck_vehicles or a.static_mask:   # 장애물 검사도 CCTV 에 맞게 (obstacle_zoom.py 설명 참고)
         vmodel = None
         if a.recheck_vehicles:
             from ultralytics import YOLO
             vmodel = YOLO(str(Path(a.system) / "yolov8m.pt"))
         ds.scan_roi = make_scan_roi(a.obstacle_imgsz, (lambda: now_boxes) if a.drop_on_vehicles else None,
                                     persist=a.obstacle_persist, now=lambda: tuple(now_frame), persist_sec=a.obstacle_persist_sec,
-                                    vehicle_model=vmodel)
+                                    vehicle_model=vmodel, static_mask=_mask_fn(a.static_mask, now_frame))
     ds.EVENT_LABEL.update({"lane_change": "LANE", "solid_cross": "SOLID", "multi_lane_change": "MULTI",
                            "lane_swerve": "L-SWERVE", "lane_hard_brake": "L-BRAKE", "lane_stop": "L-STOP"})
     if "--anomaly-types" not in rest:                           # main 기본 종류 + 내 판정기의 기본 보고 종류 (예전에 정한 그대로)
